@@ -85,6 +85,18 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     /// @notice Upper bound accepted from `priceFeed.decimals()`.
     uint8 public constant MAX_PRICE_DECIMALS = 36;
 
+    /// @notice Upper bound accepted from a token's `decimals()` (deposit asset and legs).
+    uint8 constant MAX_TOKEN_DECIMALS = 36;
+
+    /// @notice Highest accepted oracle price magnitude.
+    /// @dev Bounds the scale arithmetic in {_valueInDepositAsset} /
+    ///      {_depositValueToAssetAmount}: with `depositDecimals <= 36`, the products
+    ///      `price * 10**depositDecimals` and `10**depositDecimals * price` stay below
+    ///      2**256 only while `price < 10**41`; 10**40 keeps a full order of magnitude
+    ///      of headroom. No realistic asset price at any supported decimal scale
+    ///      approaches this bound, so anything at or above it is an unusable quote.
+    uint256 constant MAX_ACCEPTED_PRICE = 10 ** 40;
+
     // ═══════════════════════════════════════════════════════════════════════
     //  Immutable configuration
     // ═══════════════════════════════════════════════════════════════════════
@@ -106,6 +118,15 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     mapping(address => uint256) private _targetWeights;
     mapping(address => uint8) private _assetDecimals;
     Strategy private _strategy;
+
+    /// @notice Every strategy token ever allocated, kept for the life of the vault.
+    /// @dev Valuation ({grossAssets}) and liquidity ({_ensureLiquidity}) walk this
+    ///      registry rather than the active allocation, so {setStrategy} can never
+    ///      orphan held balance: a leg that leaves the strategy keeps counting in NAV
+    ///      and stays ordinary-liquidatable until it is actually sold (VK-M01). The
+    ///      deposit asset is never admitted (VK-M02), so cash is counted exactly once.
+    address[] private _inventory;
+    mapping(address => bool) private _inInventory;
 
     // ═══════════════════════════════════════════════════════════════════════
     //  Roles
@@ -221,6 +242,7 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     error InvalidParameter(string param, uint256 value);
     error UnknownStrategyAsset(address asset);
     error PriceUnavailable(address asset);
+    error PriceOutOfRange(address asset, uint256 price);
     error StalePrice(address asset, uint256 updatedAt, uint256 threshold);
     error SwapFailed(address tokenIn, address tokenOut, uint256 amountIn);
     error NoPool(address tokenIn, address tokenOut);
@@ -272,7 +294,9 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         if (feed.decimals() > MAX_PRICE_DECIMALS) revert InvalidParameter("feedDecimals", feed.decimals());
 
         depositAsset = IERC20(depositAsset_);
-        depositDecimals = IERC20Metadata(depositAsset_).decimals();
+        uint8 assetDecimals = IERC20Metadata(depositAsset_).decimals();
+        if (assetDecimals > MAX_TOKEN_DECIMALS) revert InvalidParameter("depositDecimals", assetDecimals);
+        depositDecimals = assetDecimals;
         priceFeed = feed;
         uniRouter = IUniswapV3SwapRouter(uniRouter_);
 
@@ -308,6 +332,67 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         return uint8(SHARE_DECIMALS_OFFSET);
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    //  ERC-4626 — fee-adjusted conversions (VK-L02)
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    //  Exit execution assesses elapsed fees *before* it prices the exit, so a quote
+    //  taken from the stored NAV would understate the shares burned / overstate the
+    //  assets paid. Every conversion therefore prices against what totalAssets will
+    //  be the instant {_assessFees} runs. Inside a mutating flow {_assessFees} has
+    //  already run, the pending amount is zero, and these functions are exactly the
+    //  OpenZeppelin ones — execution economics are unchanged.
+
+    /// @dev The fee amount {_assessFees} would book if it ran right now.
+    /// @dev Mirrors the arithmetic in {_assessFees} exactly; the two must move
+    ///      together. Keep them in sync when touching either.
+    function _pendingFeeAssets() internal view returns (uint256 feeAssets) {
+        if (managementFee == 0 && performanceFee == 0) return 0;
+
+        uint256 elapsed = block.timestamp - _lastFeeAssessment;
+        if (elapsed == 0) return 0;
+
+        uint256 total = totalAssets();
+        uint256 supply = totalSupply();
+        if (total == 0 || supply == 0) return 0;
+
+        if (managementFee != 0) {
+            feeAssets += Math.mulDiv(total, managementFee * elapsed, 365 days * BPS_DENOMINATOR);
+        }
+
+        if (performanceFee != 0) {
+            uint256 pps = Math.mulDiv(1e18, total + 1, supply + 10 ** SHARE_DECIMALS_OFFSET);
+            // An unset high-water mark seeds on the first assessment and charges
+            // nothing, exactly as {_assessFees} does.
+            if (_highWaterMark != 0 && pps > _highWaterMark) {
+                uint256 profit = Math.mulDiv(pps - _highWaterMark, supply, 1e18);
+                feeAssets += Math.mulDiv(profit, performanceFee, BPS_DENOMINATOR);
+            }
+        }
+    }
+
+    /// @dev {totalAssets} net of the fees an assessment in this same transaction
+    ///      would immediately deduct.
+    function _totalAssetsNetOfPendingFees() internal view returns (uint256) {
+        uint256 net = totalAssets();
+        uint256 pending = _pendingFeeAssets();
+        unchecked {
+            return net > pending ? net - pending : 0;
+        }
+    }
+
+    /// @dev OpenZeppelin's formula with the fee-adjusted asset side (VK-L02).
+    function _convertToShares(uint256 assets, Math.Rounding rounding) internal view override returns (uint256) {
+        return
+            Math.mulDiv(assets, totalSupply() + 10 ** _decimalsOffset(), _totalAssetsNetOfPendingFees() + 1, rounding);
+    }
+
+    /// @dev OpenZeppelin's formula with the fee-adjusted asset side (VK-L02).
+    function _convertToAssets(uint256 shares, Math.Rounding rounding) internal view override returns (uint256) {
+        return
+            Math.mulDiv(shares, _totalAssetsNetOfPendingFees() + 1, totalSupply() + 10 ** _decimalsOffset(), rounding);
+    }
+
     /// @notice Net assets under management: gross assets less accrued, uncollected fees.
     function totalAssets() public view virtual override(ERC4626) returns (uint256) {
         uint256 gross = grossAssets();
@@ -321,9 +406,12 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     function grossAssets() public view returns (uint256 gross) {
         gross = depositAsset.balanceOf(address(this));
 
-        uint256 len = _assets.length;
+        // Walks the *inventory* registry, not the active allocation: a leg that
+        // leaves {setStrategy} keeps its balance, keeps its price and keeps counting
+        // until it is actually sold (VK-M01).
+        uint256 len = _inventory.length;
         for (uint256 i; i < len; ++i) {
-            address asset_ = _assets[i];
+            address asset_ = _inventory[i];
             uint256 balance = IERC20(asset_).balanceOf(address(this));
             if (balance != 0) gross += _valueInDepositAsset(asset_, balance);
         }
@@ -475,8 +563,17 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         if (amount == 0) return 0;
         uint256 price = _priceOf(asset_);
 
-        uint256 usdValue = Math.mulDiv(amount, price, 10 ** priceFeed.decimals());
-        return Math.mulDiv(usdValue, 10 ** depositDecimals, 10 ** _assetDecimals[asset_]);
+        // One full-precision evaluation of amount * price * 10**depositDecimals /
+        // (10**priceDecimals * 10**assetDecimals): the former two-stage floor
+        // discarded fractional value whenever the strategy token's quantum was
+        // coarser than the deposit asset's (VK-L06). The scale products are bounded
+        // by construction: price < MAX_ACCEPTED_PRICE and every decimal count is
+        // capped at MAX_TOKEN_DECIMALS, so both products stay well below 2**256.
+        return Math.mulDiv(
+            amount,
+            price * (10 ** uint256(depositDecimals)),
+            10 ** (uint256(priceFeed.decimals()) + uint256(_assetDecimals[asset_]))
+        );
     }
 
     /// @notice Converts a deposit-asset value into an amount of `asset`, rounding down.
@@ -498,8 +595,15 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         if (valueInDepositAsset == 0) return 0;
         uint256 price = _priceOf(asset_);
 
-        uint256 usdValue = Math.mulDiv(valueInDepositAsset, 10 ** priceFeed.decimals(), 10 ** depositDecimals);
-        return Math.mulDiv(usdValue, 10 ** _assetDecimals[asset_], price, rounding);
+        // Exact inverse of {_valueInDepositAsset} in one scaled evaluation (VK-L06):
+        // value * 10**assetDecimals * 10**priceDecimals / (10**depositDecimals * price),
+        // rounded once at the final scale.
+        return Math.mulDiv(
+            valueInDepositAsset,
+            10 ** (uint256(_assetDecimals[asset_]) + uint256(priceFeed.decimals())),
+            (10 ** uint256(depositDecimals)) * price,
+            rounding
+        );
     }
 
     /// @dev Fetches a price and enforces freshness locally, so the vault does not
@@ -508,10 +612,15 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         IStockPriceFeed feed = priceFeed;
         uint256 price = feed.getPrice(asset_);
         if (price == 0) revert PriceUnavailable(asset_);
+        // Scale products in the conversion helpers stay below 2**256 only under this
+        // bound; anything at or above it is an unusable quote (VK-L06).
+        if (price >= MAX_ACCEPTED_PRICE) revert PriceOutOfRange(asset_, price);
 
         uint256 updatedAt = feed.lastUpdate(asset_);
         uint256 threshold = feed.stalenessThreshold();
-        if (updatedAt == 0 || block.timestamp - updatedAt > threshold) {
+        // An observation dated after this block is not usable either: reject it
+        // explicitly instead of underflowing the age subtraction (VK-H01).
+        if (updatedAt == 0 || updatedAt > block.timestamp || block.timestamp - updatedAt > threshold) {
             revert StalePrice(asset_, updatedAt, threshold);
         }
         return price;
@@ -557,15 +666,18 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     function rebalance() external nonReentrant whenNotPaused onlyKeeperOrOwner {
         _assessFees();
 
-        uint256 len = _assets.length;
+        // Walks the *inventory*, so a retired leg is ordinary-liquidated in the same
+        // pass (VK-M01): its target weight is zero, the excess sells down, and the
+        // raised deposit asset funds whatever still has room.
+        uint256 len = _inventory.length;
         uint256 moved;
 
         for (uint256 i; i < len; ++i) {
-            address asset_ = _assets[i];
+            address asset_ = _inventory[i];
             uint256 totalValue = totalAssets();
             if (totalValue == 0) break;
 
-            uint256 targetWeight = _targetWeights[asset_];
+            uint256 targetWeight = _targetWeights[asset_]; // zero for a retired leg
             uint256 balance = IERC20(asset_).balanceOf(address(this));
             uint256 currentValue = balance == 0 ? 0 : _valueInDepositAsset(asset_, balance);
             uint256 currentWeight = Math.mulDiv(currentValue, BPS_DENOMINATOR, totalValue);
@@ -607,16 +719,23 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         emit Rebalanced(block.timestamp, totalAssets(), moved);
     }
 
-    /// @dev Sells strategy positions until at least `required` deposit asset is idle.
+    /// @dev Sells strategy positions until at least `required + _reservedCash()`
+    ///      deposit asset is idle: the free cash left behind after the caller's
+    ///      outflow must still cover every ring-fenced liability — uncollected fees
+    ///      and, in the async vault, every pending/claimable request bucket
+    ///      (VK-H02). Callers that are *settling* a liability (fee collection, an
+    ///      async claim) zero or decrement their bucket BEFORE calling, so those
+    ///      amounts are never double-counted.
     function _ensureLiquidity(uint256 required) internal {
         uint256 cash = depositAsset.balanceOf(address(this));
-        if (cash >= required) return;
+        uint256 target = required + _reservedCash();
+        if (cash >= target) return;
 
-        uint256 shortfall = required - cash;
-        uint256 len = _assets.length;
+        uint256 shortfall = target - cash;
+        uint256 len = _inventory.length;
 
         for (uint256 i; i < len && shortfall != 0; ++i) {
-            address asset_ = _assets[i];
+            address asset_ = _inventory[i];
             uint256 balance = IERC20(asset_).balanceOf(address(this));
             if (balance == 0) continue;
 
@@ -639,7 +758,7 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         }
 
         uint256 available = depositAsset.balanceOf(address(this));
-        if (available < required) revert InsufficientLiquidity(required, available);
+        if (available < target) revert InsufficientLiquidity(target, available);
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -873,6 +992,13 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
             _targetWeights[asset_] = newStrategy.weights[i];
             _assetDecimals[asset_] = _readDecimals(asset_);
 
+            // Register once, keep forever (VK-M01): a later {setStrategy} that drops
+            // this leg leaves it in the inventory, still valued and still sellable.
+            if (!_inInventory[asset_]) {
+                _inInventory[asset_] = true;
+                _inventory.push(asset_);
+            }
+
             // Fail fast: an unpriceable leg would make totalAssets() revert, which
             // would brick deposits, withdrawals and rebalances.
             _priceOf(asset_);
@@ -882,7 +1008,9 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         emit StrategyUpdated(oldAssets, oldWeights, newStrategy.assets, newStrategy.weights);
     }
 
-    function _validateStrategy(address[] memory assets_, uint256[] memory weights) internal pure {
+    /// @dev Read-only ({view}) so an operator can dry-run validation before calling
+    ///      {setStrategy} (VK-M02 remediation).
+    function _validateStrategy(address[] memory assets_, uint256[] memory weights) internal view {
         uint256 len = assets_.length;
         if (len != weights.length) revert InvalidStrategy("LENGTH_MISMATCH");
         if (len == 0 || len > MAX_STRATEGIES) revert InvalidStrategy("INVALID_LENGTH");
@@ -890,6 +1018,11 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         uint256 sum;
         for (uint256 i; i < len; ++i) {
             if (assets_[i] == address(0)) revert InvalidStrategy("ZERO_ADDRESS");
+            // VK-M02: cash is counted once, as cash. Admitting the deposit asset as a
+            // leg would add the same balance a second time through {grossAssets}'s
+            // position loop (and value it as an 18-decimal strategy token) — plus a
+            // rebalance would attempt to swap the asset for itself.
+            if (assets_[i] == address(depositAsset)) revert InvalidStrategy("DEPOSIT_ASSET");
             if (weights[i] > MAX_SINGLE_WEIGHT) revert InvalidStrategy("MAX_WEIGHT");
             for (uint256 j = i + 1; j < len; ++j) {
                 if (assets_[i] == assets_[j]) revert InvalidStrategy("DUPLICATE_ASSET");
@@ -1017,6 +1150,15 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     {
         if (receiver == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
+        // Recovery must not touch cash that is ring-fenced for fee recipients or
+        // async claimants: fees and recovery are outflows from the same pool and
+        // cannot both be paid (VK-H02).
+        if (token == address(depositAsset)) {
+            uint256 cash = depositAsset.balanceOf(address(this));
+            uint256 reserved = _reservedCash();
+            uint256 free = cash > reserved ? cash - reserved : 0;
+            if (amount > free) revert InsufficientLiquidity(amount, free);
+        }
         IERC20(token).safeTransfer(receiver, amount);
         emit EmergencyWithdraw(token, amount, receiver);
     }

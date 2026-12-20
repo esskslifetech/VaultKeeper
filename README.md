@@ -429,6 +429,45 @@ rewritten; this is the mapping from the audit findings to what now exists. Full 
   Uniswap factory). If any of them move on mainnet, the suite fails rather than silently
   adapting — which is the point, but it is maintenance.
 
+### Trust assumptions and operational notes
+
+These correspond to the review's §5 observations (VK-N01 … VK-N06). They are design/operations
+decisions to document and own, not code defects:
+
+* **Authority graph (VK-N01).** `emergencyWithdraw` is reachable by the keeper *and* — through
+  the immutable `Automation` governor — by the Automation governor. Two-step ownership transfer
+  does **not** rotate the keeper, pauser, fee recipient or oracle manager, and PriceFeed
+  ownership transfer does not rotate the oracle manager or pauser. A former owner can retain
+  powerful delegated roles after a correct handoff. Treat every one of these roles as trusted
+  until expressly revoked, document the full graph, and perform deliberate rotation on any
+  personnel change.
+* **Exit-cost bearer (VK-N02).** `_withdraw` prices the entitlement at the oracle mark before
+  `_ensureLiquidity` sells; venue fees, slippage and impact therefore fall on the *remaining*
+  holders, and a full-NAV exit can be unpayable if the venue pays below the mark (the vault
+  reverts rather than under-deliver — see the full-redemption note above). Redemption requests
+  in the async vault now raise and ring-fence their cash at request time (VK-H02), which bounds
+  this cost to the moment of commitment; buffers, per-epoch limits and venue validation remain
+  deployment choices.
+* **Oracle quorum (VK-N03).** Aggregation accepts a single remaining valid source; there is no
+  minimum-source quorum, maximum accepted spread, or confidence-to-price bound — Pyth
+  confidence is metadata, not a rejection policy. Source weights and the assumption that
+  sources fail independently are explicit configuration choices, not enforced invariants.
+* **Freshness policy (VK-N04).** `PriceFeed.getPrice` applies the per-asset staleness plus a
+  300-second heartbeat grace, `isPriceFresh` applies the threshold without grace, and the vault
+  re-applies the *global* threshold to the observation timestamp it reads back. Since the
+  VK-H01 fix, `lastUpdate` is the source observation time and `lastRefreshed` is the cache
+  write; pausing PriceFeed blocks updates but does not itself invalidate an already-cached
+  price. Confirm the intended policy per deployment.
+* **Self-fulfillment (VK-N05).** `selfFulfill` lets a controller advance its own pending
+  requests without the keeper, so MANUAL mode does not enforce a review delay, batching
+  approval or a market-open gate. That is intentional liveness, not an access-control bypass —
+  decide whether it fits the intended settlement model.
+* **Configuration assumptions (VK-N06).** Tokens, router and feeds are owner-selected. The
+  vault assumes its feed prices are denominated in the deposit asset's quote currency (a USD
+  feed needs a stablecoin/quote-currency assumption), tokens are non-taxed/non-rebasing with
+  stable metadata, decimals are bounded (`MAX_TOKEN_DECIMALS`), and price magnitudes are
+  bounded (`MAX_ACCEPTED_PRICE`). No metadata match authenticates a token issuer.
+
 ## 11. Tokenised equities: what is verified, and what the vault actually trades
 
 The original repository claimed a deep xStocks integration — invented function names
@@ -540,6 +579,14 @@ script`, `forge lint src test` (stays at 0), `forge test`, and a regression test
 Two things are out of scope by design: the frontend (`web/` was a dangling gitlink and has been
 removed) and the subgraph (`subgraph/` is a schema with no mappings). A half-built component is
 worse than an absent one, because the README then has to describe something that is not there.
+
+## 13. Contributors
+
+* [**SFS-Labs**](https://github.com/SFS-Labs) — independent pre-launch source review of this
+  repository (`VaultKeeper_PreLaunch_Review`, revision 3, baseline `020a662`), whose findings
+  (VK-H01 … VK-L06) are fixed and covered by `test_review_*` regressions in this tree.
+
+Thank you Mathias for the contribution! We're really thankful for your review, It's sad that we couldn't do much for you but all the best!
 
 ## License
 

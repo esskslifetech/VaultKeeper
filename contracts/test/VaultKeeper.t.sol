@@ -741,6 +741,163 @@ contract VaultKeeperTest is Test {
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    //  Review regressions — VK-M01, VK-M02, VK-L02, VK-L06, VK-H02
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// VK-M01: replacing a strategy leg must not orphan its held balance — the
+    /// position keeps counting in NAV and stays ordinary-liquidatable until it is
+    /// actually sold. Before the fix a held 20 000 000 000-unit position vanished
+    /// from NAV the moment the allocation stopped naming it.
+    function test_review_strategyMigrationPreservesExistingNAV() public {
+        vm.prank(user);
+        vault.deposit(1_000_000e6, user);
+        vault.rebalance();
+
+        uint256 aaplBalance = aapl.balanceOf(address(vault));
+        assertGt(aaplBalance, 0, "leg funded before the migration");
+        uint256 navBefore = vault.totalAssets();
+
+        // Drop AAPLx entirely (legs are capped at 9_000 bps, so the replacement
+        // needs two assets: MSFTx at 90%, a fresh third token at 10%).
+        MockERC20 goog = new MockERC20("Alphabet xStock", "GOOGx", 18);
+        feed.setPrice(address(goog), 100e18);
+        router.setPair(address(usdc), address(goog), 1e18, 100e18);
+        goog.mint(address(router), 1_000_000e18);
+
+        address[] memory next = new address[](2);
+        next[0] = address(msft);
+        next[1] = address(goog);
+        uint256[] memory w = new uint256[](2);
+        w[0] = 9_000;
+        w[1] = 1_000;
+        vault.setStrategy(next, w);
+
+        assertEq(vault.totalAssets(), navBefore, "held AAPLx still counted after leaving the strategy");
+        assertEq(aapl.balanceOf(address(vault)), aaplBalance, "balance untouched by the migration");
+
+        // And it is ordinary-liquidatable: the next rebalance sells the retired leg down.
+        vm.prank(keeper);
+        vault.rebalance();
+        assertLt(aapl.balanceOf(address(vault)), aaplBalance, "retired leg sold during rebalance");
+        // Sold at the oracle mark, so the migration costs the portfolio nothing.
+        assertApproxEqAbs(vault.totalAssets(), navBefore, 1e6, "NAV preserved through the liquidation");
+    }
+
+    /// VK-M02: the deposit asset can never be a strategy leg — it would be counted
+    /// twice (once as cash, once as a position) and a rebalance would try to swap
+    /// the asset for itself.
+    function test_review_depositCashCannotBeCountedAsSeparatePosition() public {
+        address[] memory one = new address[](1);
+        one[0] = address(usdc);
+        uint256[] memory w = new uint256[](1);
+        w[0] = 10_000;
+
+        vm.expectRevert(abi.encodeWithSelector(VaultKeeper.InvalidStrategy.selector, "DEPOSIT_ASSET"));
+        vault.setStrategy(one, w);
+
+        // The rejection also fires inside a mixed allocation.
+        address[] memory mixed = new address[](2);
+        mixed[0] = address(usdc);
+        mixed[1] = address(aapl);
+        uint256[] memory w2 = new uint256[](2);
+        w2[0] = 5_000;
+        w2[1] = 5_000;
+        vm.expectRevert(abi.encodeWithSelector(VaultKeeper.InvalidStrategy.selector, "DEPOSIT_ASSET"));
+        vault.setStrategy(mixed, w2);
+
+        // The original strategy is untouched by the rejected calls.
+        assertEq(vault.strategy().assets.length, 2, "strategy unchanged after reverts");
+    }
+
+    /// VK-L02: the preview taken before a withdrawal must bound the shares the
+    /// same transaction actually burns. Execution assesses elapsed fees first,
+    /// and the preview now prices those same fees — so the bound is exact.
+    function test_review_withdrawPreviewMustBoundSharesInSameTransaction() public {
+        vault.setManagementFee(1_000); // 10% / year
+        vm.prank(user);
+        vault.deposit(1_000_000e6, user);
+
+        vm.warp(block.timestamp + 365 days);
+
+        uint256 assets = 100_000e6;
+        uint256 previewedShares = vault.previewWithdraw(assets); // pre-assessment, fee-adjusted
+
+        vm.prank(user);
+        uint256 burned = vault.withdraw(assets, user, user); // assesses first, then prices
+
+        assertLe(burned, previewedShares, "preview bounds the shares burned");
+        assertEq(burned, previewedShares, "preview == execution on the same fee state");
+    }
+
+    /// VK-L02, redeem direction: the previewed payout must bound what is actually
+    /// paid out of the same transaction.
+    function test_review_redeemPreviewMustBoundAssetsInSameTransaction() public {
+        vault.setManagementFee(1_000);
+        vm.prank(user);
+        vault.deposit(1_000_000e6, user);
+
+        vm.warp(block.timestamp + 365 days);
+
+        uint256 shares = vault.balanceOf(user) / 10;
+        uint256 previewedAssets = vault.previewRedeem(shares);
+
+        vm.prank(user);
+        uint256 paid = vault.redeem(shares, user, user);
+
+        assertLe(paid, previewedAssets, "preview bounds the assets paid");
+        assertEq(paid, previewedAssets, "preview == execution on the same fee state");
+    }
+
+    /// VK-L06: valuation of a token coarser than the deposit asset must not
+    /// double-floor. A 0-decimal token priced at 1.5 deposit units is worth
+    /// exactly 1.5 units each; the old two-stage conversion reported 1.0 for odd
+    /// amounts (1 264 000 000 instead of 1 264 500 000 in the review).
+    function test_review_l06_zero_decimal_asset_valuation_is_exact() public {
+        MockERC20 zero = new MockERC20("Zero Decimal", "ZERO", 0);
+        feed.setPrice(address(zero), 1.5e18); // $1.50 at 18-decimal feed scale
+
+        // Two legs (the per-leg cap forbids a single 100% allocation): ZERO at
+        // 90%, the existing AAPLx leg at 10% with a zero balance.
+        address[] memory next = new address[](2);
+        next[0] = address(zero);
+        next[1] = address(aapl);
+        uint256[] memory w = new uint256[](2);
+        w[0] = 9_000;
+        w[1] = 1_000;
+        vault.setStrategy(next, w);
+
+        zero.mint(address(vault), 3); // 3 tokens = 4.500000 USDC exactly
+        assertEq(vault.totalAssets(), 4_500_000, "3 x $1.50 = 4.500000 USDC, no lost fraction");
+
+        IVaultKeeper.StrategySnapshot[] memory snaps = vault.strategyBreakdown();
+        assertEq(snaps[0].valueInDepositAsset, 4_500_000, "single-mulDiv valuation, not double-floored");
+    }
+
+    /// VK-H02: fee recipients and claimants are paid first — `emergencyWithdraw`
+    /// of the deposit asset cannot touch ring-fenced cash.
+    function test_review_h02_emergency_withdraw_cannot_touch_reserved_cash() public {
+        vault.setManagementFee(1_000);
+        vm.prank(user);
+        vault.deposit(1_000_000e6, user);
+        vm.warp(block.timestamp + 365 days);
+        vm.prank(user);
+        vault.deposit(1e6, user); // any flow assesses: ~10% of NAV now owed as fees
+
+        uint256 cash = usdc.balanceOf(address(vault));
+        uint256 accrued = vault.accruedFees();
+        assertGt(accrued, 0, "fee liability exists");
+        assertGt(cash, accrued, "free cash exists alongside it");
+
+        // The whole balance is NOT free: it includes the accrued fees.
+        vm.expectRevert(abi.encodeWithSelector(VaultKeeper.InsufficientLiquidity.selector, cash, cash - accrued));
+        vault.emergencyWithdraw(address(usdc), cash, other);
+
+        // The free portion can still be recovered, and the fee cash stays behind.
+        vault.emergencyWithdraw(address(usdc), cash - accrued, other);
+        assertEq(usdc.balanceOf(address(vault)), accrued, "ring-fenced fee cash untouched");
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     //  Helpers
     // ═══════════════════════════════════════════════════════════════════════
 

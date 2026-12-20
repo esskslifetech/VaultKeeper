@@ -504,4 +504,80 @@ contract PriceFeedTest is Test {
         }
         assertEq(filled, 10, "ring buffer full");
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    //  Review regressions — VK-H01 (observation-anchored freshness)
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// VK-H01: a Chainlink round's age must be judged from its OWN timestamp, not
+    /// from when the cache happened to be written. Before the fix a 7200-second-old
+    /// round could be re-adopted and become "fresh" against a 3600-second limit.
+    function test_review_oldChainlinkRoundMustNotBecomeFresh() public {
+        cl1.set(200e8); // observation stamped now
+        feed.addSource(asset, address(cl1), PriceFeed.SourceType.Chainlink, 10_000, bytes32(0));
+        feed.updatePrice(asset);
+
+        uint256 observedAt = feed.lastUpdate(asset);
+        assertEq(observedAt, block.timestamp, "adopted with the source's observation time");
+        assertEq(feed.lastRefreshed(asset), block.timestamp, "ingestion recorded separately");
+        assertTrue(feed.isPriceFresh(asset));
+
+        // The round's observation ages past the 3600s threshold while the cache
+        // write stays recent.
+        vm.warp(observedAt + 3_600 + 1);
+
+        // Re-reading the same stale round must NOT re-anchor freshness: adoption
+        // is refused outright...
+        vm.expectRevert(abi.encodeWithSelector(PriceFeed.NoValidSources.selector, asset));
+        feed.updatePrice(asset);
+
+        // ...the cached value ages from its OBSERVATION, not from a cache write...
+        assertEq(feed.lastUpdate(asset), observedAt, "observation timestamp survived any cache activity");
+        assertFalse(feed.isPriceFresh(asset), "stale from the source's own timestamp");
+
+        // ...and once past threshold + heartbeat grace the price stops reading at all.
+        vm.warp(observedAt + 3_600 + 301);
+        vm.expectRevert(abi.encodeWithSelector(PriceFeed.PriceStale.selector, asset, observedAt, 3_600));
+        feed.getPrice(asset);
+    }
+
+    /// VK-H01, Pyth direction: `publishTime` must survive cache adoption the same
+    /// way a Chainlink round timestamp does — the old code checked age only at
+    /// ingestion and then re-anchored `updatedAt` to `now` on every write.
+    function test_review_pythSourceAgeMustSurviveCacheAdoption() public {
+        uint64 published = uint64(block.timestamp);
+        pyth.setPrice(PYTH_ID, 200e8, 0, -8, published);
+        feed.addSource(asset, address(pyth), PriceFeed.SourceType.Pyth, 10_000, PYTH_ID);
+        feed.updatePrice(asset);
+
+        assertEq(feed.lastUpdate(asset), uint256(published), "updatedAt is the publish time");
+        assertEq(feed.lastRefreshed(asset), block.timestamp, "cached just now");
+
+        // Two hours later the cache write would look fresh, but the source is not.
+        vm.warp(uint256(published) + 7_200);
+        assertEq(feed.lastUpdate(asset), uint256(published), "publish time not re-anchored");
+        assertFalse(feed.isPriceFresh(asset), "aged from publishTime, not from ingestion");
+
+        // The same stale quote cannot be re-adopted to manufacture freshness.
+        vm.expectRevert(abi.encodeWithSelector(PriceFeed.NoValidSources.selector, asset));
+        feed.updatePrice(asset);
+    }
+
+    /// VK-H01, documented tolerance policy: an observation further in the future
+    /// than MAX_CLOCK_SKEW is rejected outright, while within-skew stamps are
+    /// accepted and clamped so no consumer ever subtracts a future timestamp.
+    function test_review_h01_future_observation_is_rejected_beyond_skew() public {
+        // Beyond skew: unusable, not silently adopted.
+        pyth.setPrice(PYTH_ID, 200e8, 0, -8, uint64(block.timestamp + feed.MAX_CLOCK_SKEW() + 1));
+        feed.addSource(asset, address(pyth), PriceFeed.SourceType.Pyth, 10_000, PYTH_ID);
+        vm.expectRevert(abi.encodeWithSelector(PriceFeed.NoValidSources.selector, asset));
+        feed.updatePrice(asset);
+
+        // Within skew: accepted, but stamped no later than this block.
+        pyth.setPrice(PYTH_ID, 200e8, 0, -8, uint64(block.timestamp + 60));
+        feed.updatePrice(asset);
+        assertEq(feed.getPrice(asset), 200e8, "small clock lead tolerated");
+        assertEq(feed.lastUpdate(asset), block.timestamp, "future stamp clamped to now");
+        assertTrue(feed.isPriceFresh(asset));
+    }
 }

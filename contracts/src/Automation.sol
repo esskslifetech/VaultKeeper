@@ -44,6 +44,10 @@ error KeeperNotAllowed(address keeper);
 error VaultKeeperNotAuthorized(address automation, address vaultKeeper);
 error LiquidationNotConfigured();
 error ZeroAddress();
+/// @dev The payload requested trigger bits outside the documented set (VK-L01).
+error UnknownTriggerBits(uint256 bitmask);
+/// @dev The payload selected no work at all (VK-L01).
+error NoWorkSelected();
 
 /// @title Automation
 /// @notice Chainlink Automation-compatible keeper that drives {VaultKeeper} rebalances
@@ -262,19 +266,45 @@ contract Automation is AutomationCompatibleInterface, ReentrancyGuard {
         (uint8 version, uint256 triggerBitmask, uint256 context) = _decodePerformData(performData);
         if (version != DATA_VERSION) revert UnsupportedDataVersion(version);
 
-        bool anySuccess;
+        // VK-L01: only the four documented triggers exist, and at least one must be
+        // requested. Both rejections revert BEFORE any breaker bookkeeping: a
+        // caller-selected or empty payload is not a failed execution attempt, so it
+        // must never walk the vault toward an irreversible keeper lockout.
+        uint256 knownBits = TRIGGER_TIME_REBALANCE | TRIGGER_PRICE_DEVIATION | TRIGGER_LIQUIDATION | TRIGGER_FEE_SWEEP;
+        if (triggerBitmask & ~knownBits != 0) revert UnknownTriggerBits(triggerBitmask);
+        if (triggerBitmask == 0) revert NoWorkSelected();
 
+        bool anySuccess;
+        bool attempted; // an action was selected, due, and actually tried
+
+        // Each action re-checks its own due-ness against on-chain state before it
+        // runs: caller-supplied bits are a *request*, not authority (VK-L01).
         // Exactly one rebalance per upkeep, even when several rebalance triggers fire.
         if (triggerBitmask & (TRIGGER_TIME_REBALANCE | TRIGGER_PRICE_DEVIATION) != 0) {
-            if (_executeRebalance()) anySuccess = true;
+            if (_checkTimeRebalance() || _checkPriceDeviation()) {
+                attempted = true;
+                if (_executeRebalance()) anySuccess = true;
+            }
         }
 
         if (triggerBitmask & TRIGGER_LIQUIDATION != 0) {
-            if (_executeLiquidations(context)) anySuccess = true;
+            // The executor refuses to act unless the view's own preconditions hold —
+            // gate and configuration re-checked at execution, not only advertised by
+            // checkUpkeep (VK-L04).
+            if (
+                liquidationEnabled && address(xStocks) != address(0) && collateralAsset != address(0)
+                    && address(collateralPriceFeed) != address(0)
+            ) {
+                attempted = true;
+                if (_executeLiquidations(context)) anySuccess = true;
+            }
         }
 
         if (triggerBitmask & TRIGGER_FEE_SWEEP != 0) {
-            if (_executeFeeSweep()) anySuccess = true;
+            if (_checkFeeSweep()) {
+                attempted = true;
+                if (_executeFeeSweep()) anySuccess = true;
+            }
         }
 
         uint256 gasUsed = gasStart - gasleft();
@@ -284,9 +314,16 @@ contract Automation is AutomationCompatibleInterface, ReentrancyGuard {
         if (anySuccess) {
             ++totalSuccessfulUpkeeps;
             consecutiveFailures = 0;
-        } else {
+        } else if (attempted) {
+            // Only a genuinely attempted-but-failed execution advances the breaker
+            // (VK-L01): a stale or unsatisfiable-but-honest attempt is a real failure
+            // and should count.
             ++consecutiveFailures;
             _recordError("PERFORM_UPKEEP", _errorString("No action succeeded"));
+        } else {
+            // Nothing was due: record the miss for observability without touching the
+            // breaker, so replaying stale data can never DoS the automation (VK-L01).
+            _recordError("PERFORM_UPKEEP", _errorString("No due work in request"));
         }
 
         emit UpkeepExecuted(block.timestamp, triggerBitmask, anySuccess, gasUsed);
@@ -384,17 +421,36 @@ contract Automation is AutomationCompatibleInterface, ReentrancyGuard {
         }
 
         string[] memory stocks = xStocks.getSupportedStocks();
-        uint256 len = stocks.length;
-        if (len > MAX_LIQUIDATION_BATCH) len = MAX_LIQUIDATION_BATCH;
+        // Scan the same index domain checkUpkeep selected over (0..MAX_CHECK_ASSETS),
+        // but stop after MAX_LIQUIDATION_BATCH *attempted* positions (VK-L05). The
+        // old bound on the loop itself made indices ≥ MAX_LIQUIDATION_BATCH
+        // unreachable: their bits were selectable but never executed, and with no
+        // cursor they never would be.
+        uint256 scanLen = stocks.length;
+        if (scanLen > MAX_CHECK_ASSETS) scanLen = MAX_CHECK_ASSETS;
 
-        for (uint256 i; i < len; ++i) {
+        uint256 processed;
+        for (uint256 i; i < scanLen && processed < MAX_LIQUIDATION_BATCH; ++i) {
             if ((context >> i) & 1 == 0) continue;
 
             string memory symbol = stocks[i];
             uint256 balance = xStocks.xStockBalanceOf(address(vault), symbol);
             if (balance == 0) continue;
 
-            uint256 minCollateralOut = _minCollateralOut(balance, symbol);
+            // The mask was computed in checkUpkeep; the world may have moved since.
+            // Re-validate so a healthy position is never liquidated just because an
+            // older report flagged it (VK-L04).
+            if (!xStocks.isPositionLiquidatable(address(vault), symbol)) continue;
+
+            (bool quoteValid, uint256 minCollateralOut) = _minCollateralOut(balance, symbol);
+            if (!quoteValid) {
+                // No usable floor on at least one price leg: skip rather than hand
+                // `liquidate` an unconstrained minimum (VK-L04).
+                _recordError(string.concat("LIQUIDATE_", symbol), _errorString("Unusable price quote"));
+                continue;
+            }
+
+            ++processed; // the batch slot is consumed by an attempted position
 
             // performUpkeep is nonReentrant and governor/keeper gated; state below is
             // only accounting for the community keeper's report.
@@ -411,20 +467,29 @@ contract Automation is AutomationCompatibleInterface, ReentrancyGuard {
         }
     }
 
-    /// @dev Minimum acceptable collateral, expressed in collateral-token units.
+    /// @dev Minimum acceptable collateral, expressed in collateral-token units, and
+    ///      whether BOTH price legs produced a usable quote (VK-L04).
     ///      `balance` (18dp xStock) -> USD (8dp) -> less slippage -> collateral units.
-    function _minCollateralOut(uint256 balance, string memory symbol) internal view returns (uint256) {
+    ///      `valid = false` covers a zero, stale or future-dated quote on either leg:
+    ///      the caller must skip the position instead of liquidating it with a zero
+    ///      floor, which the venue would read as "no minimum at all".
+    function _minCollateralOut(uint256 balance, string memory symbol)
+        internal
+        view
+        returns (bool valid, uint256 minOut)
+    {
         (uint256 price, uint256 updatedAt) = xStocks.getStockPrice(symbol);
-        if (price == 0) return 0;
-        // A stale quote must not set the floor for a real liquidation: better to skip
-        // (returning 0 makes the caller skip the position) than to accept too little.
-        if (updatedAt != 0 && block.timestamp - updatedAt > XSTOCK_PRICE_MAX_AGE) return 0;
+        if (price == 0) return (false, 0);
+        // Zero means "never observed" and a future stamp would underflow the age
+        // subtraction: both are unusable, not unconstrained (VK-L04).
+        if (updatedAt == 0 || updatedAt > block.timestamp) return (false, 0);
+        if (block.timestamp - updatedAt > XSTOCK_PRICE_MAX_AGE) return (false, 0);
 
         uint256 valueUsd = Math.mulDiv(balance, price, 10 ** 18);
         uint256 minUsd = valueUsd - Math.mulDiv(valueUsd, liquidationSlippageBps, BPS_DENOMINATOR);
 
-        uint256 collateralPrice = collateralPriceFeed.getPrice(collateralAsset);
-        if (collateralPrice == 0) return 0;
+        (bool collateralOk, uint256 collateralPrice) = _usableCollateralPrice();
+        if (!collateralOk) return (false, 0);
 
         uint8 collateralDecimals = IERC20Metadata(collateralAsset).decimals();
 
@@ -432,7 +497,26 @@ contract Automation is AutomationCompatibleInterface, ReentrancyGuard {
         // divide by the price to land in collateral-token units.
         uint256 valueAtPriceScale =
             Math.mulDiv(minUsd, 10 ** collateralPriceFeed.decimals(), 10 ** XSTOCK_PRICE_DECIMALS);
-        return Math.mulDiv(valueAtPriceScale, 10 ** collateralDecimals, collateralPrice);
+        return (true, Math.mulDiv(valueAtPriceScale, 10 ** collateralDecimals, collateralPrice));
+    }
+
+    /// @dev Collateral quote with the full usability policy applied (VK-L04): the
+    ///      read is wrapped so a MUST-revert feed cannot take down the whole upkeep,
+    ///      and a quote that is zero or fails the feed's own freshness rule is
+    ///      rejected rather than converted into an unconstrained floor.
+    function _usableCollateralPrice() internal view returns (bool ok, uint256 price) {
+        try collateralPriceFeed.getPrice(collateralAsset) returns (uint256 p) {
+            if (p == 0) return (false, 0);
+            price = p;
+        } catch {
+            return (false, 0);
+        }
+        try collateralPriceFeed.isPriceFresh(collateralAsset) returns (bool fresh) {
+            if (!fresh) return (false, 0);
+        } catch {
+            return (false, 0);
+        }
+        return (true, price);
     }
 
     // ────────────────────────────────────────────────────────────────────────

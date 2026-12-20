@@ -36,6 +36,13 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
     uint256 public constant MIN_STALENESS = 60; // 1 minute
     uint256 public constant MAX_STALENESS = 86_400; // 24 hours
     uint256 public constant HEARTBEAT_GRACE = 300; // 5 minutes
+    /// @notice Documented tolerance policy for a source observation that is dated
+    ///         after this block's timestamp (VK-H01): off-chain signers (Pyth
+    ///         `publishTime`) run on their own clocks and can legitimately lead the
+    ///         chain by a few seconds. Observations further in the future than this
+    ///         are rejected outright; within it, the observation is clamped to `now`
+    ///         when adopted so no consumer ever subtracts a future timestamp.
+    uint256 public constant MAX_CLOCK_SKEW = 300; // 5 minutes
     uint256 public constant MAX_ASSETS = 64;
     uint256 public constant HISTORY_SIZE = 10;
     uint8 public constant MAX_PRICE_DECIMALS = 36;
@@ -64,9 +71,15 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
     struct PriceData {
         uint256 price;
         uint256 confidence;
+        /// @dev Conservative *observation* time: the oldest accepted source
+        ///      timestamp behind the adopted aggregate (clamped to `now` for
+        ///      within-skew future stamps). Freshness is measured from THIS, never
+        ///      from when the cache was written (VK-H01).
         uint256 updatedAt;
         uint256 sourceCount;
         bool isStale;
+        /// @dev When the aggregate was written to the cache (ingestion time).
+        uint256 cachedAt;
     }
 
     struct HistoricalPrice {
@@ -81,6 +94,9 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
         uint256 minPrice;
         uint256 maxPrice;
         uint256 spread;
+        /// @dev Oldest observation time among the accepted sources — the timestamp
+        ///      the adopted aggregate must be stamped with (VK-H01).
+        uint256 observationTime;
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -339,7 +355,7 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
             }
         }
 
-        _adoptPrice(asset, result.price, result.confidence, result.sourceCount);
+        _adoptPrice(asset, result.price, result.confidence, result.sourceCount, result.observationTime);
     }
 
     /// @notice Clears a tripped circuit breaker so the asset can be updated again.
@@ -359,17 +375,32 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
         if (price == 0) revert ZeroPrice(asset, "OVERRIDE_ZERO");
 
         circuitBreakerActive[asset] = false;
-        _adoptPrice(asset, price, 0, 0);
+        // A governance override IS the observation: the manager is asserting this
+        // value as of this block, so it is stamped with `now`, not inherited.
+        _adoptPrice(asset, price, 0, 0, block.timestamp);
         emit PriceOverride(asset, price, reason);
     }
 
-    function _adoptPrice(address asset, uint256 price, uint256 confidence, uint256 sourceCount) internal {
+    /// @dev Adopts an aggregate with its observation time preserved. Freshness
+    ///      (`updatedAt`) anchors to the oldest accepted source, while `cachedAt`
+    ///      records ingestion; a source stamp slightly ahead of this block (within
+    ///      {MAX_CLOCK_SKEW}) is clamped to `now` so consumers never subtract a
+    ///      future timestamp (VK-H01).
+    function _adoptPrice(address asset, uint256 price, uint256 confidence, uint256 sourceCount, uint256 observationTime)
+        internal
+    {
+        if (observationTime > block.timestamp) observationTime = block.timestamp;
         _updateHistory(asset, price);
         _priceData[asset] = PriceData({
-            price: price, confidence: confidence, updatedAt: block.timestamp, sourceCount: sourceCount, isStale: false
+            price: price,
+            confidence: confidence,
+            updatedAt: observationTime,
+            sourceCount: sourceCount,
+            isStale: false,
+            cachedAt: block.timestamp
         });
 
-        emit PriceUpdated(asset, price, confidence, block.timestamp, sourceCount);
+        emit PriceUpdated(asset, price, confidence, observationTime, sourceCount);
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -385,7 +416,9 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
         if (data.price == 0) revert ZeroPrice(asset, "NOT_SET");
 
         uint256 threshold = assetStaleness[asset] > 0 ? assetStaleness[asset] : globalStaleness;
-        if (block.timestamp - data.updatedAt > threshold + HEARTBEAT_GRACE) {
+        // A stamp beyond this block is not merely stale, it is unusable: reject it
+        // explicitly instead of underflowing the age subtraction (VK-H01).
+        if (data.updatedAt > block.timestamp || block.timestamp - data.updatedAt > threshold + HEARTBEAT_GRACE) {
             revert PriceStale(asset, data.updatedAt, threshold);
         }
         return data.price;
@@ -394,6 +427,14 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
     /// @inheritdoc IStockPriceFeed
     function lastUpdate(address asset) external view override returns (uint256) {
         return _priceData[asset].updatedAt;
+    }
+
+    /// @notice When the current aggregate was written to the cache (ingestion time).
+    /// @dev Freshness is NOT measured from this — see {lastUpdate} (VK-H01). Kept
+    ///      for monitoring: a large `lastUpdate`-to-`lastRefreshed` gap means the
+    ///      sources are older than the cache write suggests.
+    function lastRefreshed(address asset) external view returns (uint256) {
+        return _priceData[asset].cachedAt;
     }
 
     /// @inheritdoc IStockPriceFeed
@@ -409,6 +450,7 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
         if (data.price == 0) return false;
 
         uint256 threshold = assetStaleness[asset] > 0 ? assetStaleness[asset] : globalStaleness;
+        if (data.updatedAt > block.timestamp) return false;
         return (block.timestamp - data.updatedAt) <= threshold;
     }
 
@@ -446,12 +488,13 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
         uint256 confidenceSum;
         uint256 minPrice = type(uint256).max;
         uint256 maxPrice;
+        uint256 minObservation = type(uint256).max;
 
         for (uint256 i; i < len; ++i) {
             PriceSource storage src = sources[i];
             if (!src.isActive) continue;
 
-            (bool success, uint256 price, uint256 confidence) = _fetchPrice(src, asset);
+            (bool success, uint256 price, uint256 confidence, uint256 observationTime) = _fetchPrice(src, asset);
             if (success && price > 0) {
                 prices[validCount] = price;
                 weights[validCount] = src.weight;
@@ -459,6 +502,7 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
                 confidenceSum += confidence;
                 if (price < minPrice) minPrice = price;
                 if (price > maxPrice) maxPrice = price;
+                if (observationTime < minObservation) minObservation = observationTime;
                 ++validCount;
 
                 src.lastSuccess = block.timestamp;
@@ -482,7 +526,11 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
             sourceCount: validCount,
             minPrice: minPrice,
             maxPrice: maxPrice,
-            spread: maxPrice - minPrice
+            spread: maxPrice - minPrice,
+            // The aggregate is only as fresh as its OLDEST accepted source: a cached
+            // 1-second-old write that hides a 7200-second-old round must not pass a
+            // 3600-second freshness check (VK-H01).
+            observationTime: minObservation
         });
     }
 
@@ -523,58 +571,84 @@ contract PriceFeed is IStockPriceFeed, Ownable2Step {
     function _fetchPrice(PriceSource storage src, address asset)
         internal
         view
-        returns (bool success, uint256 price, uint256 confidence)
+        returns (bool success, uint256 price, uint256 confidence, uint256 observationTime)
     {
         if (src.sourceType == SourceType.Chainlink) {
-            return _fetchChainlink(src);
+            return _fetchChainlink(src, asset);
         }
         if (src.sourceType == SourceType.Pyth) {
             return _fetchPyth(src, asset);
         }
         // Unreachable: {addSource} rejects types that are not implemented.
-        return (false, 0, 0);
+        return (false, 0, 0, 0);
     }
 
-    function _fetchChainlink(PriceSource storage src) internal view returns (bool, uint256, uint256) {
+    /// @dev Whether a source observation time is usable *at adoption time*: not in
+    ///      the future beyond {MAX_CLOCK_SKEW}, and not older than the asset's
+    ///      staleness threshold (VK-H01). Every source path validates here instead of
+    ///      trusting the cache write to be recent.
+    function _observationUsable(uint256 observationTime, address asset) internal view returns (bool) {
+        if (observationTime == 0) return false;
+        if (observationTime > block.timestamp) {
+            // Small future skew is tolerated (documented in {MAX_CLOCK_SKEW});
+            // anything beyond it is a broken clock, not a quote.
+            return observationTime - block.timestamp <= MAX_CLOCK_SKEW;
+        }
+        uint256 threshold = assetStaleness[asset] > 0 ? assetStaleness[asset] : globalStaleness;
+        return block.timestamp - observationTime <= threshold;
+    }
+
+    function _fetchChainlink(PriceSource storage src, address asset)
+        internal
+        view
+        returns (bool, uint256, uint256, uint256)
+    {
         try AggregatorV3Interface(src.sourceAddress).latestRoundData() returns (
             uint80, int256 answer, uint256, uint256 updatedAt, uint80
         ) {
-            if (answer <= 0 || updatedAt == 0) return (false, 0, 0);
+            if (answer <= 0 || updatedAt == 0) return (false, 0, 0, 0);
+            // A round can carry a valid answer with an arbitrarily old timestamp;
+            // age is judged per-source, against the asset's threshold, not against
+            // "when we happened to read it" (VK-H01).
+            if (!_observationUsable(updatedAt, asset)) return (false, 0, 0, 0);
 
             uint8 feedDecimals = AggregatorV3Interface(src.sourceAddress).decimals();
             // `answer > 0` is enforced by the guard above.
             // forge-lint: disable-next-line(unsafe-typecast)
             uint256 normalized = _rescale(uint256(answer), feedDecimals, decimals);
-            return (true, normalized, 0);
+            return (true, normalized, 0, updatedAt);
         } catch {
-            return (false, 0, 0);
+            return (false, 0, 0, 0);
         }
     }
 
-    function _fetchPyth(PriceSource storage src, address asset) internal view returns (bool, uint256, uint256) {
-        if (src.pythPriceId == bytes32(0)) return (false, 0, 0);
+    function _fetchPyth(PriceSource storage src, address asset)
+        internal
+        view
+        returns (bool, uint256, uint256, uint256)
+    {
+        if (src.pythPriceId == bytes32(0)) return (false, 0, 0, 0);
 
         try IPyth(src.sourceAddress).getPriceUnsafe(src.pythPriceId) returns (PythStructs.Price memory p) {
-            if (p.price <= 0 || p.publishTime == 0) return (false, 0, 0);
-
-            uint256 threshold = assetStaleness[asset] > 0 ? assetStaleness[asset] : globalStaleness;
-            if (block.timestamp > p.publishTime && block.timestamp - p.publishTime > threshold) {
-                return (false, 0, 0);
-            }
+            if (p.price <= 0 || p.publishTime == 0) return (false, 0, 0, 0);
+            // Age and future-skew policy in one place, exactly as for Chainlink
+            // (VK-H01): the check used to live only at ingestion and the cache
+            // re-anchored `updatedAt` to `now` on every adoption.
+            if (!_observationUsable(p.publishTime, asset)) return (false, 0, 0, 0);
 
             // Pyth reports int64; the positivity guard above makes the widening safe.
             // forge-lint: disable-next-line(unsafe-typecast)
             uint256 rawPrice = uint256(uint64(p.price));
             uint256 normalized = _rescalePyth(rawPrice, p.expo);
-            if (normalized == 0) return (false, 0, 0);
+            if (normalized == 0) return (false, 0, 0, 0);
 
             uint256 normalizedConfidence;
             if (p.conf > 0) {
                 normalizedConfidence = _rescalePyth(uint64(p.conf), p.expo);
             }
-            return (true, normalized, normalizedConfidence);
+            return (true, normalized, normalizedConfidence, p.publishTime);
         } catch {
-            return (false, 0, 0);
+            return (false, 0, 0, 0);
         }
     }
 

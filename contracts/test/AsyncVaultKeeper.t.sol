@@ -402,7 +402,26 @@ contract AsyncVaultKeeperTest is Test {
 
         assertEq(vault.maxWithdraw(alice), snapshot, "maxWithdraw reports the processed payout");
         assertEq(vault.maxRedeem(alice), shares, "maxRedeem reports processed shares");
-        assertEq(vault.maxDeposit(bob), type(uint256).max, "deposits are always requestable");
+
+        // VK-L03: deposit/mint here are *claim* functions, so the advertised maximum
+        // is the controller's own claimable capacity — never the unreachable
+        // type(uint256).max — while admission of new requests is exposed separately.
+        assertEq(vault.maxDeposit(bob), 0, "no claimable capacity without a fulfilled request");
+        assertEq(vault.maxMint(bob), 0, "no mint capacity without a fulfilled request");
+        assertEq(vault.maxRequestDeposit(), type(uint256).max, "admission itself stays open");
+
+        _requestDeposit(bob, 100_000e6);
+        _fulfill(bob);
+        assertEq(vault.maxDeposit(bob), 100_000e6, "maxDeposit tracks the claimable amount");
+
+        // The advertised mint maximum must itself be claimable: minting exactly it
+        // fits inside the claimable balance and never reverts.
+        uint256 mintable = vault.maxMint(bob);
+        assertGt(mintable, 0, "mint capacity exists against the fulfilled request");
+        vm.prank(bob);
+        uint256 cost = vault.mint(mintable, bob);
+        assertLe(cost, 100_000e6, "claim cost bounded by the claimable assets");
+        assertEq(vault.claimableDepositRequest(0, bob), 100_000e6 - cost, "remainder stays claimable");
     }
 
     function test_pause_blocks_requests_and_claims() public {
@@ -436,19 +455,25 @@ contract AsyncVaultKeeperTest is Test {
         assertEq(vault.claimableDepositRequest(0, bob), 0);
     }
 
-    function test_redeem_claim_liquidates_when_cash_is_short() public {
+    /// VK-H02: the payout is raised and ring-fenced when the *request* is placed —
+    /// the claim never has to hope the market is still there. Before the fix the
+    /// vault only discovered the shortfall at claim time, after prices could move.
+    function test_redeem_request_liquidates_when_cash_is_short() public {
         uint256 shares = vault.balanceOf(alice) / 2;
+        // The portfolio is fully invested: today's idle cash cannot cover the payout.
+        assertLt(usdc.balanceOf(address(vault)), vault.convertToAssets(shares), "starts cash short by construction");
+
         _requestRedeem(alice, shares);
         _fulfillRedeem(alice);
 
         uint256 owed = vault.claimableRedeemAssets(alice);
         uint256 idle = usdc.balanceOf(address(vault));
-        assertLt(idle, owed, "cash short: the payout must come from the strategy");
+        assertGe(idle, owed, "payout cash raised and ring-fenced at request time");
 
         uint256 before = usdc.balanceOf(alice);
         vm.prank(alice);
         vault.redeem(shares, alice, alice);
-        assertEq(usdc.balanceOf(alice) - before, owed, "paid in full after liquidation");
+        assertEq(usdc.balanceOf(alice) - before, owed, "paid in full");
     }
 
     function test_partial_claims_are_proportional() public {
@@ -507,5 +532,93 @@ contract AsyncVaultKeeperTest is Test {
 
         assertGt(vault.accruedFees(), 0, "fees accrued");
         assertLt(vault.totalAssets(), navBefore + 100_000e6, "NAV is net of accrued fees");
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    //  Review regressions — VK-H02, VK-M03, VK-L03
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// VK-H02 (the review's headline property): once a fixed redemption liability
+    /// is recorded, a subsequent market loss must not leave it uncovered. Before
+    /// the fix the payout stayed fixed while the portfolio fell, and `totalAssets`
+    /// clamped to zero without recording the deficit.
+    function test_review_fixedRedemptionLiabilitiesRemainCoveredUnderMarketLoss() public {
+        uint256 shares = vault.balanceOf(alice) / 2;
+        _requestRedeem(alice, shares);
+        _fulfillRedeem(alice);
+
+        uint256 owed = vault.claimableRedeemAssets(alice);
+        assertGe(usdc.balanceOf(address(vault)), owed, "funded at request time");
+
+        // The market falls 30% between request and claim.
+        feed.setPrice(address(aapl), (P_AAPL * 70) / 100);
+        feed.setPrice(address(msft), (P_MSFT * 70) / 100);
+
+        assertGe(usdc.balanceOf(address(vault)), owed, "liability still cash-backed after the loss");
+
+        // The claimant is paid in full regardless of the crash.
+        uint256 before = usdc.balanceOf(alice);
+        vm.prank(alice);
+        vault.redeem(shares, alice, alice);
+        assertEq(usdc.balanceOf(alice) - before, owed, "paid in full after market loss");
+    }
+
+    /// Control: the same flow with an unchanged market stays covered — the fix
+    /// must not depend on prices moving.
+    function test_review_unchangedMarketRequestsRemainCovered_control() public {
+        uint256 shares = vault.balanceOf(alice) / 2;
+        _requestRedeem(alice, shares);
+        _fulfillRedeem(alice);
+
+        uint256 owed = vault.claimableRedeemAssets(alice);
+        assertGe(usdc.balanceOf(address(vault)), owed, "covered at request");
+
+        uint256 before = usdc.balanceOf(alice);
+        vm.prank(alice);
+        vault.redeem(shares, alice, alice);
+        assertEq(usdc.balanceOf(alice) - before, owed, "paid in full");
+    }
+
+    /// VK-M03: a redeem request settles the elapsed fee clock, exactly like a
+    /// synchronous exit. Before the fix the request snapshotted a gross-of-fee
+    /// entitlement, burned shares without assessing, and `accruedFees` stayed at
+    /// zero until an unrelated flow ran.
+    function test_review_redeemRequestSettlesElapsedFees() public {
+        vault.setManagementFee(1_000); // 10% / year
+        vm.warp(block.timestamp + 30 days);
+
+        uint256 shares = vault.balanceOf(alice) / 4;
+        _requestRedeem(alice, shares);
+
+        assertGt(vault.accruedFees(), 0, "request settles the fee clock immediately");
+
+        // The fixed entitlement is priced NET of the fees the same request assessed.
+        uint256 owed = vault.requestState(alice).pendingRedeemAssets;
+        assertEq(owed, vault.convertToAssets(shares), "entitlement net of settled fees");
+    }
+
+    /// VK-L03: `maxDeposit`/`maxMint` advertise claimable capacity — never an
+    /// unreachable type(uint256).max — and request admission is a separate view.
+    function test_review_asyncDepositLimitTracksClaimableAssets() public {
+        assertEq(vault.maxDeposit(alice), 0, "empty controller has zero claim capacity");
+        assertEq(vault.maxMint(alice), 0, "empty controller has zero mint capacity");
+        assertEq(vault.maxRequestDeposit(), type(uint256).max, "requests themselves stay open");
+
+        _requestDeposit(bob, 250_000e6);
+        assertEq(vault.maxDeposit(bob), 0, "pending (unfulfilled) request is not yet claimable");
+        _fulfill(bob);
+        assertEq(vault.maxDeposit(bob), 250_000e6, "capacity appears when the request is fulfilled");
+
+        // The advertised capacity is real: claiming exactly maxDeposit succeeds.
+        uint256 claimable = vault.maxDeposit(bob);
+        vm.prank(bob);
+        vault.deposit(claimable, bob);
+        assertEq(vault.maxDeposit(bob), 0, "capacity consumed by the claim");
+
+        // Paused blocks both claim capacity and request admission.
+        vault.setPaused(true);
+        assertEq(vault.maxDeposit(bob), 0, "paused: no claim capacity");
+        assertEq(vault.maxRequestDeposit(), 0, "paused: no admission");
+        vault.setPaused(false);
     }
 }
