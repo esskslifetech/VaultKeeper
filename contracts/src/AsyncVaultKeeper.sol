@@ -191,34 +191,33 @@ contract AsyncVaultKeeper is VaultKeeper, IERC165 {
     ///      *new* requests is exposed separately by {maxRequestDeposit}.
     ///      `maxWithdraw`/`maxRedeem` report the processed balance, per ERC-7540.
     function maxDeposit(address controller) public view virtual override returns (uint256) {
-        if (paused) return 0;
-        return _requests[controller].claimableAssets;
+        return paused ? 0 : _requests[controller].claimableAssets;
     }
 
     function maxMint(address controller) public view virtual override returns (uint256) {
-        if (paused) return 0;
         uint256 available = _requests[controller].claimableAssets;
-        if (available == 0) return 0;
         // Largest share count whose ceiled {previewMint} claim cost still fits inside
         // `available`: floor(available * (supply + offset) / (net assets + 1)).
-        return Math.mulDiv(available, totalSupply() + 10 ** SHARE_DECIMALS_OFFSET, _totalAssetsNetOfPendingFees() + 1);
+        return paused
+            ? 0
+            : Math.mulDiv(
+                available, totalSupply() + 10 ** SHARE_DECIMALS_OFFSET, _totalAssetsNetOfPendingFees() + 1
+            );
     }
 
     /// @notice Admission capacity for *new* deposit requests, separate from the
     ///         ERC-4626 claim maximums (VK-L03 asked for admission limits to be
     ///         exposed apart from claim capacity).
-    function maxRequestDeposit() public view returns (uint256) {
+    function maxRequestDeposit() external view returns (uint256) {
         return paused ? 0 : type(uint256).max;
     }
 
     function maxWithdraw(address controller) public view virtual override returns (uint256) {
-        if (paused) return 0;
-        return _requests[controller].claimableRedeemAssets;
+        return paused ? 0 : _requests[controller].claimableRedeemAssets;
     }
 
     function maxRedeem(address controller) public view virtual override returns (uint256) {
-        if (paused) return 0;
-        return _requests[controller].claimableShares;
+        return paused ? 0 : _requests[controller].claimableShares;
     }
 
     // ────────────────────────────────────────────────────────────────────────
