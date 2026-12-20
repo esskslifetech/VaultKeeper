@@ -546,7 +546,7 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     /// @dev Makes the insolvency signal explicit for monitoring (VK-H02): a nonzero
     ///      value means pending liabilities exceed idle cash and positions must be
     ///      sold before the next outflow can be honoured.
-    function reservedCashDeficit() public view returns (uint256) {
+    function reservedCashDeficit() external view returns (uint256) {
         uint256 reserved = _reservedCash();
         uint256 cash = depositAsset.balanceOf(address(this));
         return cash >= reserved ? 0 : reserved - cash;
