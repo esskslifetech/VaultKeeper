@@ -86,7 +86,7 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     uint8 public constant MAX_PRICE_DECIMALS = 36;
 
     /// @notice Upper bound accepted from a token's `decimals()` (deposit asset and legs).
-    uint8 public constant MAX_TOKEN_DECIMALS = 36;
+    uint8 constant MAX_TOKEN_DECIMALS = 36;
 
     /// @notice Highest accepted oracle price magnitude.
     /// @dev Bounds the scale arithmetic in {_valueInDepositAsset} /
@@ -95,7 +95,7 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
     ///      2**256 only while `price < 10**41`; 10**40 keeps a full order of magnitude
     ///      of headroom. No realistic asset price at any supported decimal scale
     ///      approaches this bound, so anything at or above it is an unusable quote.
-    uint256 public constant MAX_ACCEPTED_PRICE = 10 ** 40;
+    uint256 constant MAX_ACCEPTED_PRICE = 10 ** 40;
 
     // ═══════════════════════════════════════════════════════════════════════
     //  Immutable configuration
