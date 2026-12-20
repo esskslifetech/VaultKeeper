@@ -5,14 +5,16 @@ Chainlink-Automation-compatible keeper.**
 
 Solidity 0.8.28 · Foundry · MIT
 
-> **Status: research / testnet software — not audited, not deployed.** Every claim below was
-> verified against the code in this repository. `forge test` runs **116 tests** with no network;
-> with an RPC, **131 tests** pass against live Ethereum mainnet state, including six that make
-> the vault **actually trade tokenised equities** through real Uniswap V3 pools — see
+> **Status: research / testnet software — AI-assisted review only, not deployed.** Every claim
+> below was verified against the code in this repository. `forge test` runs **159 tests** with
+> no network; with an RPC, **174 tests** pass against live Ethereum mainnet state, including six
+> that make the vault **actually trade tokenised equities** through real Uniswap V3 pools — see
 > [§11](#11-tokenised-equities-what-is-verified-and-what-the-vault-actually-trades).
-> The contracts are **not** independently audited, the frontend is **not** part of this
-> repository, and the deployment script wires up **mock** tokens, a mock oracle and a mock swap
-> venue. There is no production deployment of this code, and it must not hold real money.
+> The contracts have an **AI-assisted review** ([docs/AUDIT_2026-12_AI_ASSISTED.md](docs/AUDIT_2026-12_AI_ASSISTED.md))
+> plus the independent SFS-Labs pre-launch review — but **no independent audit sign-off**. The
+> repository now ships a web console (`web/`) and a buildable subgraph (`subgraph/`). The
+> deployment script has a local **mock demo mode** and an env-wired **production mode**; there
+> is no production deployment of this code, and it must not hold real money.
 
 ---
 
@@ -22,21 +24,23 @@ Solidity 0.8.28 · Foundry · MIT
 |---|---|
 | `contracts/` | The whole project: Solidity sources, tests, deployment script. Dependencies are vendored in `contracts/lib` (no `forge install`, no network access needed to build). |
 | `contracts/src/` | `VaultKeeper.sol`, `AsyncVaultKeeper.sol`, `PriceFeed.sol`, `Automation.sol`, `XStocksMarket.sol`, `XStockIntegration.sol` + mocks and interfaces. |
-| `contracts/test/` | 5 Foundry suites (116 tests, one per audited failure mode) plus 2 optional live-mainnet fork suites (15 tests) that trade and verify against real chain state. |
-| `contracts/script/Deploy.s.sol` | The only deployment script. Deploys mocks + vault + keeper, wires the keeper, writes `deployments/<chainId>.json`. |
-| `docs/` | [xStocks integration notes](docs/XSTOCKS_INTEGRATION.md) — including what was verified against mainnet and what is explicitly *not* wired — and the pre-rewrite audit report retained for provenance. |
+| `contracts/test/` | 8 Foundry suites (159 tests: unit, review regressions, adversarial, real-world-data, invariants) plus 2 optional live-mainnet fork suites (15 tests) that trade and verify against real chain state. |
+| `contracts/script/Deploy.s.sol` | The only deployment script, in two modes: chainid 31337 deploys the full mock demo stack; any other chain deploys strictly from validated env vars. Writes `deployments/<chainId>.json`. Runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). |
+| `docs/` | [xStocks integration notes](docs/XSTOCKS_INTEGRATION.md), the [AI-assisted security review](docs/AUDIT_2026-12_AI_ASSISTED.md), the [deployment runbook](docs/DEPLOYMENT.md), and the pre-rewrite audit report retained for provenance. |
 | `vaultkeeper` | Optional bash helper: local Anvil + deploy (`./vaultkeeper dev --deploy`). |
 | `full-summary.md` | The whole project in one pass: origin, audit findings, architecture, verification, operations, limits. Start here if you want the complete picture. |
 | `CONTRIBUTING.md` | The four gates a pull request must pass, and the rules that are not negotiable. |
 | `.github/workflows/ci.yml` | CI: fmt → build → test → lint → deploy dry run, plus an opt-in live-mainnet fork job. |
-| `subgraph/` | **A GraphQL schema only** — no manifest, no mappings, no deployment. Not buildable. |
-| `web/` | **Does not exist.** Earlier versions of this repository committed it as a gitlink pointing at a repository that no longer resolves; the dangling entry has been removed. |
+| `subgraph/` | A buildable Graph Protocol subgraph: 18-entity `schema.graphql`, manifest with VaultKeeper/PriceFeed/Automation data sources, AssemblyScript mappings, checked-in ABI snapshots. `graph codegen` + `graph build` are green; querying needs a graph-node (see `subgraph/README.md`). |
+| `web/` | Vite + React + TS console: Dashboard, Deposit & Redeem, Requests (ERC-7540), Strategy; wallet connect via injected provider; RPC proxied at `/rpc` so the browser never needs localhost. `npm run build` is green (see `web/README.md`). |
 
 ### What is *not* here
 
-* **No frontend.** No Next.js app, no npm packages, no `package.json` at the root. The
-  `vaultkeeper` script says so explicitly instead of pretending to start one.
-* **No subgraph deployment.** `subgraph/schema.graphql` alone cannot be indexed.
+* **No independent audit sign-off.** The repository contains an AI-assisted review
+  ([docs/AUDIT_2026-12_AI_ASSISTED.md](docs/AUDIT_2026-12_AI_ASSISTED.md)) and the independent
+  SFS-Labs pre-launch review — a true independent audit requires a separate reviewer.
+* **No subgraph *deployment*.** The subgraph builds, but no hosted graph-node runs here; you
+  must point it at addresses and a node yourself (`subgraph/README.md`).
 * **No xStocks position is ever taken — but tokenised equities *are* traded.** The vault
   really buys and sells **Ondo's tokenised equities on Ethereum mainnet** in the fork suite:
   TSLAon and SPYon, through the live Uniswap V3 pools, priced by Chainlink proxies the issuer
@@ -47,7 +51,7 @@ Solidity 0.8.28 · Foundry · MIT
   pool discovery, `sqrtPriceX96` pricing, oracle-divergence guard) and `XStockIntegration.sol`
   (collateral/liquidation sketch) are both **not called** by the vault or the deploy script. See
   [docs/XSTOCKS_INTEGRATION.md](docs/XSTOCKS_INTEGRATION.md).
-* **No audit, no mainnet deployment, no fund management.** Do not put real money in this.
+* **No independent audit, no mainnet deployment, no fund management.** Do not put real money in this.
 
 ---
 
@@ -80,7 +84,7 @@ Prerequisites: [Foundry](https://book.getfoundry.sh/getting-started/installation
 ```bash
 cd contracts
 forge build
-forge test                 # 116 tests, 5 suites (fork suites auto-skip)
+forge test                 # 159 tests, 8 suites (fork suites auto-skip)
 forge fmt --check src test script
 forge lint src test        # clean: 0 findings
 ```
@@ -320,12 +324,15 @@ here — no mainnet addresses or forking tests are provided or claimed.
 
 ```bash
 cd contracts
-forge test                                    # 116 tests (fork suites auto-skip)
+forge test                                    # 159 tests (fork suites auto-skip)
 forge test --match-path test/VaultKeeper.t.sol
 forge test --match-path test/PriceFeed.t.sol
 forge test --match-path test/Automation.t.sol
 forge test --match-path test/AsyncVaultKeeper.t.sol
 forge test --match-path test/VaultGovernance.t.sol    # fee sweep + share transfer policy
+forge test --match-path test/Adversarial.t.sol        # reentrancy, oracle edges, fuzzed round-trips
+forge test --match-path test/RealWorldData.t.sol      # real AAPL/MSFT marks, lifecycle, crash
+forge test --match-path test/Invariants.t.sol         # sync + async stateful invariants
 ```
 
 | Suite | Tests | Covers |
@@ -335,13 +342,16 @@ forge test --match-path test/VaultGovernance.t.sol    # fee sweep + share transf
 | `test/Automation.t.sol` | 14 | Keeper authorisation, single-rebalance-per-upkeep, trigger bits, breaker trip/reset, decoded error reasons, whitelist, pause, snapshot, emergency withdrawal. |
 | `test/AsyncVaultKeeper.t.sol` | 27 | ERC-7540 conformance (interface IDs, `preview*` reverting, request-id semantics, `share()`), request/claim lifecycle, operator and allowance matrix, NAV-exclusion accounting, per-request redemption pricing, reserved-cash rebalancing, pause. |
 | `test/VaultGovernance.t.sol` | 17 | Fee accrual and permissionless `sweepFees`, interval and recipient rules, sweep-must-not-move-share-price, keeper-triggered sweep, `TransferMode` policy (unrestricted / allowlist / locked), lock expiry, mint/burn always allowed. |
+| `test/Adversarial.t.sol` | 10 | Reentrancy through ERC-20 hooks, oracle manipulation boundaries (1e40 price cap, future-dated rounds, 37-decimal assets), fuzzed deposit/preview/redeem round-trips, fixed-redemption liabilities under market loss. |
+| `test/RealWorldData.t.sol` | 4 | Real AAPL (259.65) / MSFT (498.30) marks at 8 dp, 90-day lifecycle with fee drift ≤ 2 %, exit never worse than preview, −12 % crash with `cash ≥ owed`. |
+| `test/Invariants.t.sol` | 8 | Stateful invariants (`runs=64`, `depth=40`): async `cash ≥` all four request buckets, shortfall bounded by accrued fees, sync round-trips, M01 NAV equality, post-exit `cash ≥ accrued`. |
 | `test/XStocksFork.t.sol` | 9 | **Live Ethereum mainnet** (skipped unless `MAINNET_RPC_URL` is set): the real AAPLx token, the absence of an AAPLx market, real Uniswap V3 price math cross-checked against the real Chainlink ETH/USD and USDC/USD proxies, reciprocal pricing, and the divergence guard. |
 | `test/TokenisedEquityTrading.t.sol` | 6 | **Live Ethereum mainnet, real trades** (same skip rule): the vault deposits USDC, buys **TSLAon** and **SPYon** through the real Uniswap V3 pools at their real fee tiers, asserts the tokens land in the vault and the cash lands in the pools, marks NAV against the real Chainlink feeds, refuses to churn an on-target book, sells the equities back on redemption, proves the slippage guard blocks a sabotaged oracle against a live pool, and pins the one thing that *cannot* always work — a full-NAV redemption while the venue pays below the oracle mark. |
 
 Tests are named after the audit findings they pin down (e.g.
 `test_H5_weighted_median_is_the_true_median`). The only test doubles are the in-repo mocks plus
 two small stubs declared inside `PriceFeed.t.sol` (a Chainlink aggregator and a Pyth oracle).
-Current result: **116 passed, 0 failed, 15 skipped** without an RPC, and **131 passed, 0 failed**
+Current result: **159 passed, 0 failed, 15 skipped** without an RPC, and **174 passed, 0 failed**
 with one — the 15 fork tests only skip because they need real chain state. `forge fmt --check
 src test script` is clean; `forge lint src` and `forge lint test` report zero findings.
 
@@ -349,7 +359,7 @@ The fork suites are opt-in because they need an RPC and live market data:
 
 ```bash
 cd contracts
-MAINNET_RPC_URL=https://ethereum-rpc.publicnode.com forge test -vv          # all 131
+MAINNET_RPC_URL=https://ethereum-rpc.publicnode.com forge test -vv          # all 174
 MAINNET_RPC_URL=... forge test --match-path test/TokenisedEquityTrading.t.sol -vv
 
 # Reproducible run against a pinned block instead of latest:
@@ -394,14 +404,16 @@ rewritten; this is the mapping from the audit findings to what now exists. Full 
 | G-2 | Shares were freely transferable, so a strategy vault had no way to enforce a lock-up | `TransferMode` policy: `UNRESTRICTED` (default), `ALLOWLIST_ONLY`, `LOCKED` with an optional unlock timestamp. Mints and burns always work; only holder→holder moves are gated. |
 | G-3 | No asynchronous deposit/redemption path | `AsyncVaultKeeper.sol` implements **ERC-7540**: request → fulfill → claim, `isOperator`/`setOperator`, ERC-165 IDs for the async deposit/redeem/operator profiles plus ERC-7575 `share()`, and a NAV invariant that makes every request/claim transition share-price neutral. |
 | G-4 | `XStockIntegration.sol` was unwired *and unverifiable* — nothing showed it matched any real xStocks deployment | The vault now **trades real tokenised equities**: `test/TokenisedEquityTrading.t.sol` buys and sells TSLAon and SPYon through live Uniswap V3 pools on a mainnet fork, priced by the issuers' Chainlink feeds (141 bps round-trip cost on a $10,000 trade). `XStocksMarket.sol` validates and prices any tokenised-equity token from live pool state; `test/XStocksFork.t.sol` proves the mechanics and the absences. Two real-venue bugs surfaced and were fixed (per-leg fee tiers, withdrawal sizing). xStocks itself remains unwired *because it has no venue* — measurement in §11.4. |
-| M-1…M-12 | Wrong-asset price replacement, stale snapshots, dead health checks, unallocated deposits, dead source types, unsafe `getPriceUnsafe`, missing guards, unwired adapter, unbuildable subgraph, 13 undocumented env vars, broken CLI | Fixed in the contracts where applicable. **Deliberately left alone:** the subgraph (schema only) and the absent frontend are still absent — this README no longer claims otherwise. |
+| M-1…M-12 | Wrong-asset price replacement, stale snapshots, dead health checks, unallocated deposits, dead source types, unsafe `getPriceUnsafe`, missing guards, unwired adapter, unbuildable subgraph, 13 undocumented env vars, broken CLI | Fixed in the contracts where applicable. The **subgraph** is now buildable (manifest + mappings + ABIs, `graph build` green) and the **frontend** now exists (`web/`, production build green) — both shipped in this revision. |
 
 ---
 
 ## 10. Limitations and non-goals
 
-* Not audited; no bug bounty; no production deployment. Treat it as a teaching/reference
-  implementation of a rebalancing vault.
+* No independent audit sign-off; no bug bounty; no production deployment. An AI-assisted
+  review ([docs/AUDIT_2026-12_AI_ASSISTED.md](docs/AUDIT_2026-12_AI_ASSISTED.md)) and the
+  SFS-Labs pre-launch review exist — commission an independent audit before any value is at
+  risk. Treat the project as a teaching/reference implementation of a rebalancing vault.
 * The vault only supports one deposit asset and a fixed strategy array set by the owner, and
   there is no governance token. Requested *scope* is fixed per controller (`REQUEST_ID = 0`,
   aggregate mode) — ERC-7540 request IDs for per-request accounting are not implemented.
@@ -423,8 +435,9 @@ rewritten; this is the mapping from the audit findings to what now exists. Full 
   script call neither. On Ethereum that is a measurement, not a shortcut — see §11.
 * The keeper's fee-sweep trigger uses `try/catch`, so a sweep that reverts is recorded as a
   failed upkeep rather than surfacing as a revert.
-* The subgraph schema is not deployable as-is, and the frontend does not exist in this
-  repository.
+* The subgraph **builds** but is not deployed anywhere in this repository — you must point
+  its manifest at real addresses and run a graph-node to query it (`subgraph/README.md`).
+  The web console is a read/tx client with no audit of its own; it holds no keys.
 * The live fork suite depends on third-party addresses (an xStocks token, Chainlink proxies, a
   Uniswap factory). If any of them move on mainnet, the suite fails rather than silently
   adapting — which is the point, but it is maintenance.
@@ -576,9 +589,10 @@ Pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the fou
 and the conventions this project holds to. The short version: `forge fmt --check src test
 script`, `forge lint src test` (stays at 0), `forge test`, and a regression test for every fix.
 
-Two things are out of scope by design: the frontend (`web/` was a dangling gitlink and has been
-removed) and the subgraph (`subgraph/` is a schema with no mappings). A half-built component is
-worse than an absent one, because the README then has to describe something that is not there.
+The frontend (`web/`) and the subgraph (`subgraph/`) now live in this repository and build
+clean — contributions to both are welcome under the same gates. What remains out of scope by
+design: an independent audit sign-off (the AI-assisted review is a starting point, not a
+substitute) and any hosted deployment of the subgraph or frontend.
 
 ## 13. Contributors
 

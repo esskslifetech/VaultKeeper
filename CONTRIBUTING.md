@@ -11,7 +11,7 @@ Every pull request must pass all four. They are the same commands CI runs
 ```bash
 cd contracts
 forge build
-forge test                 # 116 tests, 5 suites - fork suites skip without an RPC
+forge test                 # 159 tests, 8 suites - fork suites skip without an RPC
 forge fmt --check src test script
 forge lint src test        # must stay at 0 findings
 ```
@@ -20,7 +20,14 @@ If your change touches the trading path, the fee logic, the oracle or the async 
 live suites too — they are the only tests that use real pools and real prices:
 
 ```bash
-MAINNET_RPC_URL=https://ethereum-rpc.publicnode.com forge test -vv    # 131 tests
+MAINNET_RPC_URL=https://ethereum-rpc.publicnode.com forge test -vv    # 174 tests
+```
+
+If your change touches `subgraph/` or `web/`, their builds must stay green too:
+
+```bash
+cd subgraph && npm install && npm run codegen && npm run build   # graph build
+cd web && npm install && npm run build                           # tsc + vite build
 ```
 
 ## Rules that are not negotiable

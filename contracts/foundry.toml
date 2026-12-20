@@ -37,3 +37,8 @@ exclude_lints = [
 
 [profile.ci]
 verbosity = 3
+
+[invariant]
+runs = 64
+depth = 40
+fail_on_revert = false

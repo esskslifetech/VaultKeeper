@@ -1,0 +1,20 @@
+{
+  "name": "vaultkeeper-subgraph",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The Graph subgraph for the VaultKeeper ERC-4626 vault system",
+  "license": "MIT",
+  "scripts": {
+    "codegen": "graph codegen",
+    "build": "graph build",
+    "deploy": "graph deploy --node https://api.studio.thegraph.com/deploy/ vaultkeeper",
+    "create-local": "graph create --node http://127.0.0.1:8000/ vaultkeeper",
+    "remove-local": "graph remove --node http://127.0.0.1:8000/ vaultkeeper",
+    "deploy-local": "graph deploy --node http://127.0.0.1:8000/ --ipfs http://127.0.0.1:5001 vaultkeeper",
+    "test": "graph build"
+  },
+  "dependencies": {
+    "@graphprotocol/graph-cli": "^0.87.0",
+    "@graphprotocol/graph-ts": "^0.35.0"
+  }
+}
