@@ -200,9 +200,7 @@ contract AsyncVaultKeeper is VaultKeeper, IERC165 {
         // `available`: floor(available * (supply + offset) / (net assets + 1)).
         return paused
             ? 0
-            : Math.mulDiv(
-                available, totalSupply() + 10 ** SHARE_DECIMALS_OFFSET, _totalAssetsNetOfPendingFees() + 1
-            );
+            : Math.mulDiv(available, totalSupply() + 10 ** SHARE_DECIMALS_OFFSET, _totalAssetsNetOfPendingFees() + 1);
     }
 
     /// @notice Admission capacity for *new* deposit requests, separate from the
