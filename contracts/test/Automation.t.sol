@@ -11,6 +11,8 @@ import {
     ConsecutiveFailuresExceeded,
     InvalidInterval,
     KeeperNotAllowed,
+    NoWorkSelected,
+    UnknownTriggerBits,
     Unauthorized,
     UnsupportedDataVersion,
     ZeroEmergencyTarget
@@ -321,5 +323,264 @@ contract AutomationTest is Test {
 
         vm.warp(t0 + INTERVAL + INTERVAL / 2);
         assertEq(automation.timeUntilNextRebalance(), 0);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    //  Review regressions — VK-L01 (upkeep payload validation)
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// VK-L01: a payload with unknown trigger bits is rejected outright, and the
+    /// rejection must not advance the failure breaker — caller-selected work is
+    /// not a failed execution attempt.
+    function test_review_l01_unknown_trigger_bits_revert_without_tripping_breaker() public {
+        vault.setKeeper(address(automation));
+
+        bytes memory bad = abi.encode(automation.DATA_VERSION(), uint256(1 << 9), uint256(0));
+        vm.expectRevert(abi.encodeWithSelector(UnknownTriggerBits.selector, uint256(1 << 9)));
+        automation.performUpkeep(bad);
+
+        assertEq(automation.consecutiveFailures(), 0, "rejection does not count as failure");
+        assertFalse(automation.circuitBreakerTripped());
+    }
+
+    /// VK-L01: an empty selection is likewise rejected without touching the breaker.
+    function test_review_l01_empty_work_does_not_advance_the_breaker() public {
+        vault.setKeeper(address(automation));
+
+        bytes memory empty = abi.encode(automation.DATA_VERSION(), uint256(0), uint256(0));
+        vm.expectRevert(NoWorkSelected.selector);
+        automation.performUpkeep(empty);
+
+        assertEq(automation.consecutiveFailures(), 0, "empty payload never trips the breaker");
+    }
+
+    /// VK-L01: a submission whose bits are no longer due records the miss for
+    /// observability but does not walk the vault toward an irreversible lockout.
+    function test_review_l01_stale_only_submission_records_miss_without_counter() public {
+        vault.setKeeper(address(automation));
+        vm.warp(block.timestamp + INTERVAL + 1);
+
+        (bool needed, bytes memory performData) = automation.checkUpkeep("");
+        assertTrue(needed);
+        automation.performUpkeep(performData);
+        assertEq(automation.totalRebalances(), 1, "the honest attempt ran");
+
+        // Back within the interval and with weights on target: the TIME bit alone
+        // is a stale request.
+        bytes memory stale = abi.encode(automation.DATA_VERSION(), automation.TRIGGER_TIME_REBALANCE(), uint256(0));
+        automation.performUpkeep(stale);
+
+        assertEq(automation.consecutiveFailures(), 0, "not-due work does not count as a failure");
+        assertEq(automation.lastError(), "PERFORM_UPKEEP: No due work in request", "miss stays observable");
+        assertEq(automation.totalRebalances(), 1, "no spurious rebalance");
+    }
+
+    /// VK-L01: a genuinely attempted failure counts, and a later success resets —
+    /// the breaker tracks execution attempts, never payload contents.
+    function test_review_l01_success_resets_breaker_after_prior_failure() public {
+        vault.setKeeper(address(automation));
+        vm.warp(block.timestamp + INTERVAL + 1);
+        (, bytes memory performData) = automation.checkUpkeep("");
+
+        vault.setKeeper(address(0xDEAD)); // the vault will reject the rebalance
+        automation.performUpkeep(performData);
+        assertEq(automation.consecutiveFailures(), 1, "attempted failure counts");
+
+        vault.setKeeper(address(automation)); // still due: the failed run advanced nothing
+        automation.performUpkeep(performData);
+        assertEq(automation.consecutiveFailures(), 0, "success resets the breaker");
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    //  Review regressions — VK-L04 / VK-L05 (liquidation execution)
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Deploys an Automation wired to a controllable xStocks mock and a usable
+    /// collateral quote, with the vault authorising it as keeper.
+    function _liquidationAutomation() internal returns (Automation bot, MockXStocks x) {
+        vm.warp(block.timestamp + 10_000); // keep all age arithmetic away from genesis
+        x = new MockXStocks();
+        bot = new Automation(address(vault), address(x), address(this), INTERVAL);
+        vault.setKeeper(address(bot));
+        bot.setCollateralConfig(address(usdc), address(feed));
+        feed.setPrice(address(usdc), 1e18); // $1 collateral quote, fresh
+    }
+
+    /// VK-L04: `liquidationEnabled` gates execution, not just the view — a keeper
+    /// payload must not be able to liquidate while the governor has the gate off.
+    function test_review_l04_liquidation_gate_is_enforced_at_execution() public {
+        (Automation bot, MockXStocks x) = _liquidationAutomation();
+        x.addStock("AAPLx", 200e8);
+        x.setBalance(address(vault), "AAPLx", 100e18);
+        x.setLiquidatable("AAPLx", true);
+
+        bytes memory data = abi.encode(bot.DATA_VERSION(), bot.TRIGGER_LIQUIDATION(), uint256(1));
+
+        bot.setLiquidationEnabled(false);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 0, "gate honoured at execution, not only in checkUpkeep");
+        assertEq(bot.consecutiveFailures(), 0, "refusal is not a failure");
+
+        bot.setLiquidationEnabled(true);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 1, "executes when the gate allows");
+    }
+
+    /// VK-L04: a zero, stale or future-dated price quote must cause a skip — never
+    /// a liquidation with a zero (unconstrained) minimum-out floor.
+    function test_review_l04_unusable_quote_skips_instead_of_floorless_liquidation() public {
+        (Automation bot, MockXStocks x) = _liquidationAutomation();
+        x.addStock("AAPLx", 200e8);
+        x.setBalance(address(vault), "AAPLx", 100e18);
+        x.setLiquidatable("AAPLx", true);
+
+        bytes memory data = abi.encode(bot.DATA_VERSION(), bot.TRIGGER_LIQUIDATION(), uint256(1));
+
+        // Zero stock quote: skipped, and the failed attempt is observable to the
+        // breaker (liquidation is genuinely not working).
+        x.setPrice("AAPLx", 0, block.timestamp);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 0, "zero quote never liquidates with no floor");
+        assertEq(bot.consecutiveFailures(), 1, "unusable quote is an observable failed attempt");
+        bot.resetCircuitBreaker();
+
+        // Future-dated quote: rejected instead of underflowing the age check.
+        x.setPrice("AAPLx", 200e8, block.timestamp + 100);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 0, "future stamp rejected");
+        bot.resetCircuitBreaker();
+
+        // Stale quote: older than XSTOCK_PRICE_MAX_AGE.
+        x.setPrice("AAPLx", 200e8, block.timestamp - bot.XSTOCK_PRICE_MAX_AGE() - 1);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 0, "stale quote rejected");
+        bot.resetCircuitBreaker();
+
+        // A usable quote (exactly at the age limit) liquidates with a real floor.
+        x.setPrice("AAPLx", 200e8, block.timestamp - bot.XSTOCK_PRICE_MAX_AGE());
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 1, "usable quote liquidates");
+        assertGt(x.lastMinCollateralOut(), 0, "a real floor was enforced");
+        assertEq(bot.consecutiveFailures(), 0, "success resets the breaker");
+    }
+
+    /// VK-L04: the liquidatability flag was computed at checkUpkeep time; the
+    /// executor must re-validate it against the world as it is now.
+    function test_review_l04_position_liquidatability_rechecked_at_execution() public {
+        (Automation bot, MockXStocks x) = _liquidationAutomation();
+        x.addStock("AAPLx", 200e8);
+        x.setBalance(address(vault), "AAPLx", 100e18);
+        x.setLiquidatable("AAPLx", true);
+
+        bytes memory data = abi.encode(bot.DATA_VERSION(), bot.TRIGGER_LIQUIDATION(), uint256(1));
+
+        // The mask says liquidate; the position has since recovered.
+        x.setLiquidatable("AAPLx", false);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 0, "healthy position never liquidated from a stale mask");
+
+        x.setLiquidatable("AAPLx", true);
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 1, "executes once liquidatable again");
+    }
+
+    /// VK-L05: selection bits span indices 0..MAX_CHECK_ASSETS-1, but the executor
+    /// used to loop only to MAX_LIQUIDATION_BATCH with no cursor — indices ≥ 5 were
+    /// unreachable forever. The cap now counts *attempted* positions, so the
+    /// remainder is reached on the next upkeep.
+    function test_review_l05_high_index_positions_are_reachable_across_upkeeps() public {
+        (Automation bot, MockXStocks x) = _liquidationAutomation();
+
+        string[7] memory symbols = ["S0", "S1", "S2", "S3", "S4", "S5", "S6"];
+        for (uint256 i; i < 7; ++i) {
+            x.addStock(symbols[i], 200e8);
+            x.setBalance(address(vault), symbols[i], 100e18);
+            x.setLiquidatable(symbols[i], true);
+        }
+
+        uint256 allBits = (1 << 7) - 1; // every index selected
+        bytes memory data = abi.encode(bot.DATA_VERSION(), bot.TRIGGER_LIQUIDATION(), allBits);
+
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), bot.MAX_LIQUIDATION_BATCH(), "batch cap respected on the first upkeep");
+
+        // The first batch zeroed positions 0..4; the SAME mask now reaches 5 and 6.
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 7, "high-index positions reached on the next upkeep");
+
+        bot.performUpkeep(data);
+        assertEq(x.liquidateCalls(), 7, "nothing left to do");
+    }
+}
+
+/// @dev Minimal controllable stand-in for the xStocks protocol: only the five
+///      functions `Automation` calls, with inspectable liquidation outcomes.
+contract MockXStocks {
+    struct Stock {
+        uint256 price; // 8-decimal USD
+        uint256 updatedAt;
+        bool liquidatable;
+    }
+
+    mapping(string => Stock) internal _stocks;
+    mapping(address => mapping(string => uint256)) internal _balances;
+    string[] internal _symbols;
+
+    uint256 public liquidateCalls;
+    string public lastSymbol;
+    uint256 public lastMinCollateralOut;
+    bool public revertLiquidate;
+
+    function addStock(string calldata symbol, uint256 price_) external {
+        if (_stocks[symbol].updatedAt == 0) _symbols.push(symbol);
+        _stocks[symbol].price = price_;
+        _stocks[symbol].updatedAt = block.timestamp;
+    }
+
+    function setPrice(string calldata symbol, uint256 price_, uint256 updatedAt_) external {
+        _stocks[symbol].price = price_;
+        _stocks[symbol].updatedAt = updatedAt_;
+    }
+
+    function setBalance(address owner, string calldata symbol, uint256 amount) external {
+        _balances[owner][symbol] = amount;
+    }
+
+    function setLiquidatable(string calldata symbol, bool value) external {
+        _stocks[symbol].liquidatable = value;
+    }
+
+    function setRevertLiquidate(bool value) external {
+        revertLiquidate = value;
+    }
+
+    function getSupportedStocks() external view returns (string[] memory) {
+        return _symbols;
+    }
+
+    function xStockBalanceOf(address owner, string calldata symbol) external view returns (uint256) {
+        return _balances[owner][symbol];
+    }
+
+    function isPositionLiquidatable(address, string calldata symbol) external view returns (bool) {
+        return _stocks[symbol].liquidatable;
+    }
+
+    function getStockPrice(string calldata symbol) external view returns (uint256, uint256) {
+        Stock storage s = _stocks[symbol];
+        return (s.price, s.updatedAt);
+    }
+
+    function liquidate(address owner, string calldata symbol, uint256 amount, uint256 minCollateralOut)
+        external
+        returns (uint256 collateralSeized, uint256)
+    {
+        if (revertLiquidate) revert("MockXStocks: liquidate failed");
+        ++liquidateCalls;
+        lastSymbol = symbol;
+        lastMinCollateralOut = minCollateralOut;
+        // A real liquidation takes the whole position.
+        _balances[owner][symbol] = 0;
+        return (amount, 0);
     }
 }

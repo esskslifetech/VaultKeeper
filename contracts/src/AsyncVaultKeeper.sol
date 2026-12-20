@@ -184,14 +184,30 @@ contract AsyncVaultKeeper is VaultKeeper, IERC165 {
     //  Limits
     // ────────────────────────────────────────────────────────────────────────
 
-    /// @dev Requests are always accepted (subject to the pause); the *claim* is what the
-    ///      claimable amount bounds. `maxWithdraw`/`maxRedeem` therefore report the
-    ///      processed balance, per ERC-7540.
-    function maxDeposit(address) public view virtual override returns (uint256) {
-        return paused ? 0 : type(uint256).max;
+    /// @dev ERC-7540 `deposit`/`mint` here are *claim* functions: they can only hand
+    ///      out assets for which a fulfilled request already exists (VK-L03). The
+    ///      advertised maximum is therefore the controller's own claimable capacity —
+    ///      the previously quoted unlimited maximum was never reachable. Admission of
+    ///      *new* requests is exposed separately by {maxRequestDeposit}.
+    ///      `maxWithdraw`/`maxRedeem` report the processed balance, per ERC-7540.
+    function maxDeposit(address controller) public view virtual override returns (uint256) {
+        if (paused) return 0;
+        return _requests[controller].claimableAssets;
     }
 
-    function maxMint(address) public view virtual override returns (uint256) {
+    function maxMint(address controller) public view virtual override returns (uint256) {
+        if (paused) return 0;
+        uint256 available = _requests[controller].claimableAssets;
+        if (available == 0) return 0;
+        // Largest share count whose ceiled {previewMint} claim cost still fits inside
+        // `available`: floor(available * (supply + offset) / (net assets + 1)).
+        return Math.mulDiv(available, totalSupply() + 10 ** SHARE_DECIMALS_OFFSET, _totalAssetsNetOfPendingFees() + 1);
+    }
+
+    /// @notice Admission capacity for *new* deposit requests, separate from the
+    ///         ERC-4626 claim maximums (VK-L03 asked for admission limits to be
+    ///         exposed apart from claim capacity).
+    function maxRequestDeposit() public view returns (uint256) {
         return paused ? 0 : type(uint256).max;
     }
 
@@ -257,6 +273,10 @@ contract AsyncVaultKeeper is VaultKeeper, IERC165 {
             _spendAllowance(owner, msg.sender, shares);
         }
 
+        // VK-M03: settle the fee clock before the entitlement is priced and the
+        // shares leave fee-bearing supply — the same ordering as a synchronous exit.
+        _assessFees();
+
         uint256 assets = super.previewRedeem(shares); // price *before* the burn
 
         RequestState storage req = _requests[controller];
@@ -271,6 +291,12 @@ contract AsyncVaultKeeper is VaultKeeper, IERC165 {
         }
 
         _burn(owner, shares);
+
+        // VK-H02: a fixed payout is committed only together with the cash that backs
+        // it. Raise the deposit asset now, while the portfolio can still be sold at
+        // today's marks, and ring-fence it through the claim: from this point the
+        // obligation is payable regardless of what prices do before fulfilment.
+        _ensureLiquidity(0);
 
         emit RedeemRequest(controller, owner, REQUEST_ID, msg.sender, shares);
         return REQUEST_ID;

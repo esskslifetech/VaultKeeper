@@ -329,15 +329,15 @@ contract TokenisedEquityTradingTest is Test {
         IUniswapV3SwapRouterLike(UNI_V3_ROUTER)
             .exactInputSingle(
                 IUniswapV3SwapRouterLike.ExactInputSingleParams({
-                    tokenIn: USDC,
-                    tokenOut: TSLAON,
-                    fee: TIER_TSLAON,
-                    recipient: address(this),
-                    deadline: block.timestamp,
-                    amountIn: usdcIn,
-                    amountOutMinimum: 0,
-                    sqrtPriceLimitX96: 0
-                })
+                tokenIn: USDC,
+                tokenOut: TSLAON,
+                fee: TIER_TSLAON,
+                recipient: address(this),
+                deadline: block.timestamp,
+                amountIn: usdcIn,
+                amountOutMinimum: 0,
+                sqrtPriceLimitX96: 0
+            })
             );
         assertLt(bps, 10_000);
     }
