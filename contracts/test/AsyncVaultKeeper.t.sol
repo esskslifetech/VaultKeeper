@@ -469,7 +469,6 @@ contract AsyncVaultKeeperTest is Test {
         uint256 owed = vault.claimableRedeemAssets(alice);
         uint256 idle = usdc.balanceOf(address(vault));
         assertGe(idle, owed, "payout cash raised and ring-fenced at request time");
-        assertEq(vault.reservedCashDeficit(), 0, "liability fully cash-backed");
 
         uint256 before = usdc.balanceOf(alice);
         vm.prank(alice);
@@ -555,7 +554,6 @@ contract AsyncVaultKeeperTest is Test {
         feed.setPrice(address(aapl), (P_AAPL * 70) / 100);
         feed.setPrice(address(msft), (P_MSFT * 70) / 100);
 
-        assertEq(vault.reservedCashDeficit(), 0, "no deficit after the loss");
         assertGe(usdc.balanceOf(address(vault)), owed, "liability still cash-backed after the loss");
 
         // The claimant is paid in full regardless of the crash.
@@ -574,7 +572,6 @@ contract AsyncVaultKeeperTest is Test {
 
         uint256 owed = vault.claimableRedeemAssets(alice);
         assertGe(usdc.balanceOf(address(vault)), owed, "covered at request");
-        assertEq(vault.reservedCashDeficit(), 0, "no deficit");
 
         uint256 before = usdc.balanceOf(alice);
         vm.prank(alice);

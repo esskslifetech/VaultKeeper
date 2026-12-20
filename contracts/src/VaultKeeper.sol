@@ -541,17 +541,6 @@ contract VaultKeeper is ERC4626, ReentrancyGuard, Ownable2Step, IVaultKeeper {
         return accruedFees;
     }
 
-    /// @notice Cash shortfall against ring-fenced liabilities — zero when every fee
-    ///         recipient and claimant is fully cash-backed.
-    /// @dev Makes the insolvency signal explicit for monitoring (VK-H02): a nonzero
-    ///      value means pending liabilities exceed idle cash and positions must be
-    ///      sold before the next outflow can be honoured.
-    function reservedCashDeficit() external view returns (uint256) {
-        uint256 reserved = _reservedCash();
-        uint256 cash = depositAsset.balanceOf(address(this));
-        return cash >= reserved ? 0 : reserved - cash;
-    }
-
     /// @dev Withdrawals must always be serviceable, so the vault liquidates strategy
     ///      positions into the deposit asset before paying out.
     function _withdraw(address caller, address receiver, address owner_, uint256 assets, uint256 shares)

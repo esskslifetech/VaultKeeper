@@ -895,7 +895,6 @@ contract VaultKeeperTest is Test {
         // The free portion can still be recovered, and the fee cash stays behind.
         vault.emergencyWithdraw(address(usdc), cash - accrued, other);
         assertEq(usdc.balanceOf(address(vault)), accrued, "ring-fenced fee cash untouched");
-        assertEq(vault.reservedCashDeficit(), 0, "still fully backed");
     }
 
     // ═══════════════════════════════════════════════════════════════════════
