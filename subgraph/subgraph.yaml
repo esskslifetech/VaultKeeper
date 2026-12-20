@@ -1,0 +1,132 @@
+specVersion: 0.0.5
+schema:
+  file: ./schema.graphql
+dataSources:
+  # ─────────────────────────────────────────────────────────────────────────
+  # Addresses below default to the latest LOCAL deployment manifest
+  # (contracts/deployments/31337.json). For any other network, replace
+  # `address`, `network` and `startBlock` — see README.md, "Deploying".
+  # ─────────────────────────────────────────────────────────────────────────
+  - kind: ethereum
+    name: VaultKeeper
+    network: mainnet
+    source:
+      address: '0xa82fF9aFd8f496c3d6ac40E2a0F282E47488CFc9'
+      abi: VaultKeeper
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.7
+      language: wasm/assemblyscript
+      entities:
+        - Vault
+        - VaultDailySnapshot
+        - VaultStrategy
+        - Asset
+        - User
+        - UserShare
+        - Deposit
+        - Withdrawal
+        - RebalanceEvent
+        - FeeCollection
+        - ProtocolMetric
+        - AuditLog
+      abis:
+        - name: VaultKeeper
+          file: ./abis/VaultKeeper.json
+        - name: ERC20
+          file: ./abis/ERC20.json
+      eventHandlers:
+        - event: Deposit(indexed address,indexed address,uint256,uint256)
+          handler: handleDeposit
+        - event: Withdraw(indexed address,indexed address,indexed address,uint256,uint256)
+          handler: handleWithdraw
+        - event: Transfer(indexed address,indexed address,uint256)
+          handler: handleTransfer
+        - event: Rebalanced(uint256,uint256,uint256)
+          handler: handleRebalanced
+        - event: RebalanceAction(indexed address,string,uint256,uint256)
+          handler: handleRebalanceAction
+        - event: StrategyUpdated(address[],uint256[],address[],uint256[])
+          handler: handleStrategyUpdated
+        - event: FeesCollected(indexed address,uint256)
+          handler: handleFeesCollected
+        - event: FeesSwept(indexed address,uint256)
+          handler: handleFeesSwept
+        - event: ManagementFeeUpdated(uint256,uint256)
+          handler: handleManagementFeeUpdated
+        - event: PerformanceFeeUpdated(uint256,uint256)
+          handler: handlePerformanceFeeUpdated
+        - event: PauseStateChanged(bool)
+          handler: handlePauseStateChanged
+        - event: EmergencyWithdraw(indexed address,uint256,indexed address)
+          handler: handleEmergencyWithdraw
+        - event: KeeperUpdated(indexed address,indexed address)
+          handler: handleKeeperUpdated
+        - event: PriceFeedUpdated(indexed address,indexed address)
+          handler: handlePriceFeedUpdated
+        - event: OwnershipTransferred(indexed address,indexed address)
+          handler: handleOwnershipTransferred
+      file: ./src/vault.ts
+
+  - kind: ethereum
+    name: PriceFeed
+    network: mainnet
+    source:
+      address: '0x4A679253410272dd5232B3Ff7cF5dbB88f295319'
+      abi: PriceFeed
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.7
+      language: wasm/assemblyscript
+      entities:
+        - Asset
+        - MarketPrice
+        - AuditLog
+        - ProtocolMetric
+      abis:
+        - name: PriceFeed
+          file: ./abis/PriceFeed.json
+        - name: ERC20
+          file: ./abis/ERC20.json
+      eventHandlers:
+        - event: PriceUpdated(indexed address,uint256,uint256,uint256,uint256)
+          handler: handlePriceUpdated
+        - event: CircuitBreakerTriggered(indexed address,uint256,uint256,uint256)
+          handler: handleCircuitBreakerTriggered
+        - event: CircuitBreakerReset(indexed address,address)
+          handler: handleCircuitBreakerReset
+        - event: AssetRegistered(indexed address)
+          handler: handleAssetRegistered
+      file: ./src/price-feed.ts
+
+  - kind: ethereum
+    name: Automation
+    network: mainnet
+    source:
+      address: '0x1613beB3B2C4f22Ee086B2b38C1476A3cE7f78E8'
+      abi: Automation
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.7
+      language: wasm/assemblyscript
+      entities:
+        - AuditLog
+        - ProtocolMetric
+      abis:
+        - name: Automation
+          file: ./abis/Automation.json
+      eventHandlers:
+        - event: UpkeepExecuted(uint256,uint256,bool,uint256)
+          handler: handleUpkeepExecuted
+        - event: ErrorRecorded(uint256,string)
+          handler: handleErrorRecorded
+        - event: EmergencyWithdrawExecuted(uint256,address,uint256,address)
+          handler: handleAutomationEmergencyWithdraw
+        - event: FeeSweepExecuted(uint256,uint256)
+          handler: handleFeeSweepExecuted
+        - event: PauseStateChanged(bool,string)
+          handler: handleAutomationPauseStateChanged
+      file: ./src/automation.ts
